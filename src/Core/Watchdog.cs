@@ -22,6 +22,7 @@ public sealed class Watchdog : IDisposable
     private DateTime _pendingVerifyUtc = DateTime.MaxValue;
     private int _displayMismatchTicks;
     private DateTime _lastExplicitApplyUtc;
+    private volatile Profile? _deferredStartup;
     private readonly Dictionary<int, int> _instanceMissingTicks = new();
     private readonly Dictionary<int, DateTime> _instanceLastRestart = new();
 
@@ -64,6 +65,9 @@ public sealed class Watchdog : IDisposable
 
     public void Stop() => _timer.Change(Timeout.Infinite, Timeout.Infinite);
 
+    /// <param name="profile">初次启动还没有上次应用记录，等驱动就绪后再应用原方案。</param>
+    internal void DeferStartup(Profile profile) => _deferredStartup = profile;
+
     public void RequestVerify(TimeSpan delay, string reason)
     {
         _pendingVerifyUtc = DateTime.UtcNow + delay;
@@ -104,7 +108,6 @@ public sealed class Watchdog : IDisposable
 
     private DateTime _manualChangeUtc = DateTime.MinValue;
     private readonly Dictionary<int, DateTime> _fpsSwitchUtc = new();
-    private DateTime _lastAdapterCheckUtc = DateTime.MinValue;
     private readonly Dictionary<int, int> _captureMismatchTicks = new();
     private DateTime _lastCredentialCheckUtc = DateTime.MinValue;
     private DateTime _lastModeSyncUtc = DateTime.MinValue;
@@ -136,7 +139,7 @@ public sealed class Watchdog : IDisposable
         }
         try
         {
-            TickCore();
+            TickCore(() => _instances.PollAsync().GetAwaiter().GetResult(), _engine.CheckHealth, DateTime.UtcNow >= _pendingVerifyUtc);
         }
         catch (Exception ex)
         {
@@ -150,19 +153,24 @@ public sealed class Watchdog : IDisposable
         }
     }
 
-    private void TickCore()
+    /// <param name="pollInstances">刷新 Sunshine 实例，不能受驱动暂停影响。</param>
+    /// <param name="checkHealth">获取当前显示器与抓取目标的健康快照。</param>
+    /// <param name="verify">本轮是否需要复核布局。</param>
+    internal void TickCore(Action pollInstances, Func<ProfileEngine.HealthReport> checkHealth, bool verify)
     {
         var notes = new List<string>();
 
         // 1) driver / keep-alive
-        if (_state.ExpectedVirtualDisplays > 0)
+        if (_engine.LastExplicitApplyUtc != default) _deferredStartup = null;
+        var deferred = _deferredStartup;
+        if (!_engine.IsBusy && (_state.ExpectedVirtualDisplays > 0 || deferred != null))
         {
             var driverNote = EnsureDriverAlive();
             if (driverNote != null) notes.Add(driverNote);
         }
         CheckKeepAliveStalls(notes);
 
-        _instances.PollAsync().GetAwaiter().GetResult();
+        pollInstances();
 
         if (_engine.IsBusy)
         {
@@ -170,14 +178,14 @@ public sealed class Watchdog : IDisposable
             return;
         }
 
-        var profile = _settings.Profile(_state.ActiveProfileId);
-        if (profile == null || !_state.LastApplySucceeded && _state.LastAppliedUtc == default)
+        var profile = deferred ?? _settings.Profile(_state.ActiveProfileId);
+        if (profile == null || deferred == null && !_state.LastApplySucceeded && _state.LastAppliedUtc == default)
         {
             LastSummary = "没有已应用的方案";
             return;
         }
 
-        var health = _engine.CheckHealth();
+        var health = checkHealth();
         if (_lastExplicitApplyUtc != _engine.LastExplicitApplyUtc)
         {
             _lastExplicitApplyUtc = _engine.LastExplicitApplyUtc;
@@ -191,7 +199,7 @@ public sealed class Watchdog : IDisposable
         }
         foreach (var virtualDisplay in profile.VirtualDisplays.Where(v => v.WindowsScalePercent > 0))
             _engine.RestoreVirtualDpiAsync(virtualDisplay.Slot).GetAwaiter().GetResult();
-        var needRepair = false;
+        var needRepair = deferred != null;
         // Windows re-enumerates everything during a monitor hot-plug (DisplayPort link retrain, KVM switch, remote
         // desktop tools): for a few seconds the virtual display may be missing although the driver still has it.
         // Sending ADD/REMOVE into that window is exactly what used to hang the driver, so repairs wait it out.
@@ -213,7 +221,6 @@ public sealed class Watchdog : IDisposable
         {
             _displayMismatchTicks = 0;
         }
-        if (!_vdd.IsOpen) needRepair = false; // nothing to repair with until the driver is back
 
         // 3) drifted capture targets
         if (health.DriftedInstances.Count > 0)
@@ -431,7 +438,7 @@ public sealed class Watchdog : IDisposable
         }
 
         // 5) scheduled verification (resume / display change)
-        if (DateTime.UtcNow >= _pendingVerifyUtc)
+        if (verify)
         {
             if (settling)
             {
@@ -445,7 +452,7 @@ public sealed class Watchdog : IDisposable
                 var restored = _engine.RestoreRememberedPositions(profile, _displayReconnect.ExpectedIds);
                 if (restored.Success)
                 {
-                    health = _engine.CheckHealth();
+                    health = checkHealth();
                     if (_displayReconnect.Complete(health.Displays)) notes.Add("已恢复显示器重连前的位置和主屏");
                     else _pendingVerifyUtc = DateTime.UtcNow.AddSeconds(6);
                 }
@@ -471,7 +478,9 @@ public sealed class Watchdog : IDisposable
             }
         }
 
-        if (needRepair && (!settling || urgentRepair) && (DateTime.UtcNow - _lastRepairUtc) > RepairInterval())
+        // 抓取目标漂移和布局复核也会请求重套方案，必须统一在最后一道入口判断驱动是否可用。
+        if (needRepair && _engine.Driver.CanApply(profile) && (!settling || urgentRepair) &&
+            (DateTime.UtcNow - _lastRepairUtc) > RepairInterval())
         {
             _lastRepairUtc = DateTime.UtcNow;
             if (urgentRepair) _keepAliveStallUtc = DateTime.MinValue; // one urgent repair per stall
@@ -480,6 +489,7 @@ public sealed class Watchdog : IDisposable
             {
                 var ok = t.Status == TaskStatus.RanToCompletion && t.Result.Success;
                 _failedRepairs = ok ? 0 : Math.Min(_failedRepairs + 1, 8);
+                if (ok) _deferredStartup = null;
                 if (!ok && _failedRepairs == 3) Log.Error("守护: 连续 3 次修复失败，降低重试频率（最长每 10 分钟一次）: " + (t.Exception?.Message ?? t.Result?.Summary));
                 if (ok && urgentRepair) _restartStreamingAfterRepair = true; // consumed by the next tick (4a)
             }, TaskScheduler.Default);
@@ -532,110 +542,30 @@ public sealed class Watchdog : IDisposable
     private string _pendingGapCause = string.Empty;
 
     private int _failedRepairs;
-    private int _driverRecoveries;
-    private DateTime _lastDriverRecoveryUtc = DateTime.MinValue;
-    private DateTime _lastDriverInstallUtc = DateTime.MinValue;
     private DateTime _lastDisplayChangeUtc = DateTime.MinValue;
 
     /// <summary>Repair interval grows with consecutive failures: 40 s, 80 s, 160 s … capped at 10 minutes.</summary>
     private TimeSpan RepairInterval() => TimeSpan.FromSeconds(Math.Min(600, 40 * Math.Pow(2, _failedRepairs)));
 
-    /// <summary>Recovery interval for the adapter: 20 s, 40 s, 80 s … capped at 10 minutes, reset by a successful open.</summary>
-    private TimeSpan DriverRecoveryInterval() => TimeSpan.FromSeconds(Math.Min(600, 20 * Math.Pow(2, Math.Min(_driverRecoveries, 6))));
-
-    /// <summary>Last adapter state seen by the watchdog (for the UI).</summary>
-    public ParsecVdd.DeviceState? AdapterState { get; private set; }
-
-    /// <summary>
-    /// Keeps the driver handle usable: reopens it, restarts the adapter when the user-mode driver host died (problem
-    /// code 43 after a display hot-plug), installs the bundled driver when it is missing. Everything that needs
-    /// administrator rights only runs when the hub is elevated; otherwise it logs once and leaves the button to the user.
-    /// </summary>
     private string? EnsureDriverAlive()
     {
-        if (_vdd.IsOpen && _vdd.IsPinging && !_vdd.Faulted && _vdd.ConsecutivePingFailures < 3)
+        if (_vdd.IsOpen && (_vdd.Faulted || _vdd.ConsecutivePingFailures >= 3))
         {
-            if (_driverRecoveries > 0 && (DateTime.UtcNow - _lastDriverRecoveryUtc) > TimeSpan.FromMinutes(5)) _driverRecoveries = 0;
-            return null;
-        }
-        if (_vdd.IsOpen && !_vdd.Faulted && _vdd.ConsecutivePingFailures < 3)
-        {
-            _vdd.StartPing();
-            return "重启 keep-alive";
-        }
-        if (_vdd.IsOpen)
-        {
-            Log.Warn($"VDD 停止响应（{(_vdd.Faulted ? "IOCTL 超时" : $"keep-alive 连续失败 {_vdd.ConsecutivePingFailures} 次")}），关闭句柄后检查设备状态");
+            Log.Warn("VDD 停止响应，关闭句柄后检查设备状态");
             _vdd.Close();
         }
+        if (_vdd.IsOpen && !_vdd.IsPinging) _vdd.StartPing();
+        var wasReady = _engine.Driver.Ready;
+        var result = _engine.Driver.EnsureReady();
+        AdapterStatus = result.Ok ? string.Empty : result.Message;
+        if (!result.Ok) return result.Message;
+        if (wasReady) return null;
 
-        var state = ParsecVdd.QueryDeviceState();
-        AdapterState = state;
-        AdapterStatus = state.Text;
-        if (state.Health == ParsecVdd.DeviceHealth.Ok && _vdd.Open())
-        {
-            _driverRecoveries = 0;
-            return "重新打开 VDD";
-        }
-
-        // the interface is gone or the device reports a problem: repair (rate limited, escalating back-off)
-        if ((DateTime.UtcNow - _lastDriverRecoveryUtc) < DriverRecoveryInterval()) return "VDD 不可用: " + state.Text;
-        _lastDriverRecoveryUtc = DateTime.UtcNow;
-        _driverRecoveries++;
-
-        if (state.Health == ParsecVdd.DeviceHealth.Missing)
-        {
-            if (!_settings.AutoInstallDriver || !ParsecVdd.HasBundledSetup || (DateTime.UtcNow - _lastDriverInstallUtc) < TimeSpan.FromMinutes(15))
-            {
-                if (_driverRecoveries == 1) Log.Error("未找到 Parsec Virtual Display Adapter：驱动未安装。请在“虚拟屏”页点击「安装驱动」");
-                return "驱动未安装";
-            }
-            if (!ProcessUtil.IsElevated())
-            {
-                if (_driverRecoveries == 1) Log.Error("驱动未安装，且当前不是管理员权限，无法自动安装。请在“虚拟屏”页点击「安装驱动」");
-                return "驱动未安装";
-            }
-            _lastDriverInstallUtc = DateTime.UtcNow;
-            Log.Warn("驱动未安装，自动安装随附的 Parsec 虚拟显示驱动…");
-            var (iok, imsg) = ParsecVdd.InstallDriver();
-            Log.Info("自动安装驱动: " + imsg);
-            if (iok && _vdd.Open()) { _driverRecoveries = 0; return "驱动已安装"; }
-            return "驱动安装: " + imsg;
-        }
-
-        if (!_settings.AutoRestartAdapter)
-        {
-            if (_driverRecoveries == 1) Log.Error($"Parsec Virtual Display Adapter 状态: {state.Text} —— 自动重启已关闭，请在“虚拟屏”页点击「重启适配器」");
-            return "VDD 不可用: " + state.Text;
-        }
-        if (!ProcessUtil.IsElevated())
-        {
-            if (_driverRecoveries == 1) Log.Error($"Parsec Virtual Display Adapter 状态: {state.Text} —— 当前不是管理员权限，无法自动重启。请在“虚拟屏”页点击「重启适配器」，或在设置里开启“以管理员权限运行”");
-            return "VDD 不可用: " + state.Text;
-        }
-        Log.Warn($"Parsec Virtual Display Adapter 状态: {state.Text}，自动重启适配器（第 {_driverRecoveries} 次）");
-        var (ok, msg) = ParsecVdd.RestartAdapterAndWait(TimeSpan.FromSeconds(25));
-        Log.Info("自动重启适配器: " + msg);
-        if (ok && _vdd.Open())
-        {
-            _driverRecoveries = 0;
-            _displayMismatchTicks = 3; // the displays are certainly gone: let the repair run on the next tick
-            _lastRepairUtc = DateTime.MinValue;
-            return "适配器已恢复";
-        }
-        return "适配器重启失败: " + msg;
-    }
-
-    /// <summary>Restarts / installs the driver right away (start-up and the UI buttons use this; it honours the same rules as the tick).</summary>
-    public string RecoverDriverNow(string reason)
-    {
-        lock (_gate)
-        {
-            _lastDriverRecoveryUtc = DateTime.MinValue;
-            _lastDriverInstallUtc = DateTime.MinValue;
-        }
-        Log.Info("检查 Parsec 驱动状态: " + reason);
-        return EnsureDriverAlive() ?? "驱动正常";
+        // 设备由外部恢复或驱动重启成功，旧布局失败的退避不应推迟重建。
+        _displayMismatchTicks = 3;
+        _lastRepairUtc = DateTime.MinValue;
+        _failedRepairs = 0;
+        return result.Message;
     }
 
     private bool LayoutMatches(Profile profile, List<DisplayInfo> displays, bool idleOff = false)

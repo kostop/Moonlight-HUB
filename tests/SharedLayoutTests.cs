@@ -290,6 +290,59 @@ internal static class SharedLayoutTests
             Check(SharedDisplayLayout.CanCacheDocument(null, new() { Server = "pc", Revision = 100 }));
             Check(SharedDisplayLayout.CanCacheDocument(new() { Revision = 500 }, new() { Server = "pc", Revision = 100 }));
         }));
+        tests.Add(("相同布局不刷新任一副本时间，同版本调整后两份同时更新", () => WithCache((doc, layout, topology) =>
+        {
+            var stamp = File.GetLastWriteTimeUtc(layout);
+            SharedDisplayLayout.SaveCache(SharedDisplayLayout.Clone(doc), layout, topology);
+            Check(File.GetLastWriteTimeUtc(layout) == stamp && File.GetLastWriteTimeUtc(topology) == stamp);
+            doc.Monitors[0] = doc.Monitors[0] with { X = -800 };
+            SharedDisplayLayout.SaveCache(doc, layout, topology);
+            Check(File.GetLastWriteTimeUtc(layout) != stamp && File.GetLastWriteTimeUtc(topology) != stamp);
+            Check(File.ReadAllBytes(layout).SequenceEqual(File.ReadAllBytes(topology)));
+            Position(SharedDisplayLayout.LoadCache(layout, topology), "main", -800, 0);
+        })));
+        foreach (var damagedLayout in new[] { true, false })
+        {
+            var name = damagedLayout ? "布局" : "拓扑";
+            tests.Add(($"{name}副本缺失、损坏或等长不匹配时仅修复该副本", () => WithCache((doc, layout, topology) =>
+            {
+                var (broken, good) = damagedLayout ? (layout, topology) : (topology, layout);
+                var stamp = File.GetLastWriteTimeUtc(good);
+                var expected = File.ReadAllBytes(good);
+                foreach (var damage in new Action[]
+                {
+                    () => File.Delete(broken),
+                    () => File.WriteAllText(broken, "{"),
+                    () => File.WriteAllText(broken, File.ReadAllText(good).Replace("main", "fake"))
+                })
+                {
+                    damage();
+                    if (!File.Exists(broken) || new FileInfo(broken).Length == 1)
+                        Position(SharedDisplayLayout.LoadCache(layout, topology), "main", 0, 0);
+                    SharedDisplayLayout.SaveCache(doc, layout, topology);
+                    Check(File.ReadAllBytes(broken).SequenceEqual(expected));
+                    Check(File.GetLastWriteTimeUtc(good) == stamp && File.ReadAllBytes(good).SequenceEqual(expected));
+                }
+            })));
+        }
+    }
+
+    /// <param name="test">在独立临时目录中执行，时间戳固定，不依赖文件系统写入精度。</param>
+    private static void WithCache(Action<SharedDisplayDocument, string, string> test)
+    {
+        var dir = Directory.CreateTempSubdirectory("hub-layout-");
+        try
+        {
+            var layout = Path.Combine(dir.FullName, "layout.json");
+            var topology = Path.Combine(dir.FullName, "topology.json");
+            var doc = new SharedDisplayDocument { Server = "pc", Revision = 123, Monitors = [Screen("main", 0, 0)] };
+            SharedDisplayLayout.SaveCache(doc, layout, topology);
+            var stamp = new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            File.SetLastWriteTimeUtc(layout, stamp);
+            File.SetLastWriteTimeUtc(topology, stamp);
+            test(doc, layout, topology);
+        }
+        finally { dir.Delete(true); }
     }
 
     /// <param name="id">测试显示器的稳定身份。</param>

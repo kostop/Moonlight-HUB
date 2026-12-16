@@ -40,12 +40,13 @@ public partial class VirtualDisplaysView : UserControl, IRefreshable
             : _deviceState?.Health switch
             {
                 ParsecVdd.DeviceHealth.Missing => "驱动未安装" + (ParsecVdd.HasBundledSetup ? "：点击「安装驱动」即可（驱动随本程序一起提供）" : "，且找不到随附的驱动安装包"),
-                ParsecVdd.DeviceHealth.Disabled => $"设备已被禁用 ({_deviceState.InstanceId})" + (elevated ? " · 守护会自动启用" : " · 点击「重启适配器」"),
+                ParsecVdd.DeviceHealth.Disabled => $"设备已被禁用 ({_deviceState.InstanceId}) · 如需启用请点击「重启适配器」",
+                ParsecVdd.DeviceHealth.Unknown => _deviceState.Text,
                 _ => $"{_deviceState?.Text ?? "设备状态未知"} ({_deviceState?.InstanceId})" + (elevated ? " · 守护正在自动恢复" : " · 当前不是管理员权限，点击「重启适配器」需要确认 UAC"),
             };
         PingText.Text = vdd.IsOpen
             ? (vdd.IsPinging ? $"keep-alive 运行中（{(vdd.IsNativeKeepAlive ? "原生线程" : "托管线程")}） · 间隔 {vdd.PingIntervalMs}ms · 上次 {(vdd.LastPingUtc == default ? "—" : (DateTime.UtcNow - vdd.LastPingUtc).TotalMilliseconds.ToString("0") + "ms 前")} · 连续失败 {vdd.ConsecutivePingFailures}" : "keep-alive 未运行！虚拟屏会被驱动移除")
-            : (elevated ? "本程序以管理员权限运行：驱动异常会自动重启，无需手动操作" : "本程序未以管理员权限运行：驱动异常时需要手动确认 UAC（设置里可开启“以管理员权限运行”）");
+            : Hub.Watchdog.AdapterStatus;
         OpenBtn.IsEnabled = present && !vdd.IsOpen;
         InstallDriverBtn.IsVisible = !present && _deviceState?.Health == ParsecVdd.DeviceHealth.Missing && ParsecVdd.HasBundledSetup;
         RestartAdapterBtn.Content = elevated ? "重启适配器" : "重启适配器 (需管理员)";
@@ -234,11 +235,10 @@ public partial class VirtualDisplaysView : UserControl, IRefreshable
         if (!await Dialogs.Confirm(_window, "重启 Parsec Virtual Display Adapter 设备会短暂移除所有虚拟屏，随后守护会自动重新应用当前方案。继续？" + prompt, "重启适配器")) return;
         Ui.RunAsync(_window, () => Task.Run(() =>
         {
-            Hub.Vdd.Close();
-            var (ok, msg) = ParsecVdd.RestartAdapterAndWait(TimeSpan.FromSeconds(25));
-            Log.Info("重启 Parsec 适配器: " + msg);
-            if (!ok) throw new InvalidOperationException(msg);
-            if (Hub.Vdd.Open() && Hub.ActiveProfile != null) _ = Hub.Engine.ApplyAsync(Hub.ActiveProfile);
+            var result = Hub.Engine.Driver.RestartManually();
+            Log.Info("重启 Parsec 适配器: " + result.Message);
+            if (!result.Ok) throw new InvalidOperationException(result.Message);
+            if (Hub.ActiveProfile != null) _ = Hub.Engine.ApplyAsync(Hub.ActiveProfile);
             Invalidate();
         }), "适配器", "已重启，正在重新应用方案");
     }

@@ -106,8 +106,7 @@ public static class SharedDisplayLayout
     {
         lock (Gate)
         {
-            _current ??= File.Exists(FilePath) ? JsonSerializer.Deserialize<SharedDisplayDocument>(File.ReadAllText(FilePath), Json) : new();
-            _current ??= new();
+            _current ??= LoadCache(FilePath, TopologyPath);
             return Clone(_current);
         }
     }
@@ -297,8 +296,7 @@ public static class SharedDisplayLayout
         catch { }
         lock (Gate)
         {
-            _current ??= File.Exists(FilePath) ? JsonSerializer.Deserialize<SharedDisplayDocument>(File.ReadAllText(FilePath), Json) : new();
-            _current ??= new();
+            _current ??= LoadCache(FilePath, TopologyPath);
             _current.Server = hub.Deskflow.LocalScreenName;
             var changed = Merge(_current, local, 0, 0);
             if (peer?.Monitors is { Count: > 0 } other)
@@ -424,26 +422,79 @@ public static class SharedDisplayLayout
         }
     }
 
-    private static void Save(SharedDisplayDocument document)
+    /// <param name="layout">Hub 布局文件。</param>
+    /// <param name="topology">Deskflow 的同内容拓扑副本，可用于恢复损坏的布局文件。</param>
+    internal static SharedDisplayDocument LoadCache(string layout, string topology)
     {
-        File.WriteAllText(FilePath, JsonSerializer.Serialize(document, Json));
-        var temp = TopologyPath + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(document, Json));
-        File.Move(temp, TopologyPath, true);
+        static SharedDisplayDocument? Read(string path)
+        {
+            if (!File.Exists(path)) return null;
+            try
+            {
+                using var input = File.OpenRead(path);
+                return JsonSerializer.Deserialize<SharedDisplayDocument>(input, Json) is
+                    { Monitors: not null, RememberedMonitors: not null } doc ? doc : null;
+            }
+            catch (JsonException) { return null; }
+        }
+        return Read(layout) ?? Read(topology) ?? new();
+    }
+
+    private static void Save(SharedDisplayDocument document) => SaveCache(document, FilePath, TopologyPath);
+
+    /// <param name="document">已合并离线位置记忆的布局，同版本也可能包含新内容。</param>
+    /// <param name="layout">Hub 布局文件。</param>
+    /// <param name="topology">Deskflow 监听修改时间的拓扑文件。</param>
+    internal static void SaveCache(SharedDisplayDocument document, string layout, string topology)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(document, Json);
+        WriteChanged(layout, bytes);
+        WriteChanged(topology, bytes);
+    }
+
+    /// <param name="path">独立核对两个副本，只原子替换缺失或内容不同的文件。</param>
+    /// <param name="content">共用的 UTF-8 布局。</param>
+    private static void WriteChanged(string path, ReadOnlySpan<byte> content)
+    {
+        if (File.Exists(path))
+        {
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (input.Length == content.Length)
+            {
+                Span<byte> buffer = stackalloc byte[4096];
+                var remaining = content;
+                while (!remaining.IsEmpty)
+                {
+                    var chunk = buffer[..Math.Min(buffer.Length, remaining.Length)];
+                    input.ReadExactly(chunk);
+                    if (!chunk.SequenceEqual(remaining[..chunk.Length])) break;
+                    remaining = remaining[chunk.Length..];
+                }
+                if (remaining.IsEmpty) return;
+            }
+        }
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllBytes(temp, content);
+            File.Move(temp, path, true);
+        }
+        finally { File.Delete(temp); }
     }
 
     /// <param name="document">服务端确认的共享布局，在角色切换后继续使用。</param>
-    public static void CacheDocument(SharedDisplayDocument document)
+    public static bool CacheDocument(SharedDisplayDocument document)
     {
         lock (Gate)
         {
-            if (!CanCacheDocument(_current, document)) return;
+            if (!CanCacheDocument(_current, document)) return false;
             var cached = Clone(document);
             if (_current != null && SameOwner(_current.Server, cached.Server))
                 RememberPositions(cached, _current.RememberedMonitors, overwrite: false);
             RememberPositions(cached, cached.Monitors, overwrite: false);
+            Save(cached);
             _current = cached;
-            Save(_current);
+            return true;
         }
     }
 

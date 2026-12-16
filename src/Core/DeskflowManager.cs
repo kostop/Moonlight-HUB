@@ -911,8 +911,8 @@ public sealed class DeskflowManager : IDisposable
         try
         {
             _lastSharedDisplayUtc = DateTime.UtcNow;
-            SharedDisplays = await PeerLink.GetSharedDisplaysAsync(SharedDisplayServerHost).ConfigureAwait(false);
-            SharedDisplayLayout.CacheDocument(SharedDisplays);
+            var snapshot = await PeerLink.GetSharedDisplaysAsync(SharedDisplayServerHost).ConfigureAwait(false);
+            if (SharedDisplayLayout.CacheDocument(snapshot)) SharedDisplays = snapshot;
         }
         catch (Exception ex) { Log.Debug("共享显示器布局: " + ex.Message); }
         finally { Interlocked.Exchange(ref _sharedDisplayFetching, 0); }

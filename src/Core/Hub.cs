@@ -125,23 +125,13 @@ public sealed class Hub : IDisposable
         Log.Info($"Moonlight Hub 启动 (exe={Paths.ExePath}, 数据目录={Paths.DataDir}, Sunshine={Settings.SunshineExe}{(Settings.SunshineIsEmbedded ? " [随附]" : string.Empty)})");
         var pruned = Paths.PruneLogs();
         if (pruned > 0) Log.Info($"已清理 {pruned} 个超过 14 天的日志文件");
-        if (ParsecVdd.IsDriverPresent())
+        if (State.ExpectedVirtualDisplays > 0 || (ActiveProfile?.VirtualCount ?? 0) > 0)
         {
-            if (Vdd.Open()) Log.Info($"Parsec VDD 已打开 (版本 0.{Vdd.Version})，keep-alive 运行中");
-            else Log.Warn(Vdd.LastError ?? "Parsec VDD 打开失败");
+            var driver = Engine.Driver.EnsureReady();
+            if (driver.Ok) Log.Info("启动时驱动检查: " + driver.Message);
+            else Log.Warn("启动时驱动检查: " + driver.Message);
         }
-        else
-        {
-            // "Fast startup" hibernates the kernel, so an adapter that failed before the shutdown is still failed after
-            // the next boot: repair it right away instead of waiting for the watchdog.
-            var state = ParsecVdd.QueryDeviceState();
-            Log.Warn($"Parsec Virtual Display Adapter 不可用: {state.Text}{(string.IsNullOrEmpty(state.InstanceId) ? string.Empty : $" ({state.InstanceId})")}");
-            if (State.ExpectedVirtualDisplays > 0 || (ActiveProfile?.VirtualCount ?? 0) > 0)
-            {
-                var note = Watchdog.RecoverDriverNow("启动时设备不可用");
-                Log.Info("启动时驱动恢复: " + note);
-            }
-        }
+        else if (ParsecVdd.IsDriverPresent() && !Vdd.Open()) Log.Warn(Vdd.LastError ?? "Parsec VDD 打开失败");
 
         foreach (var rt in Instances.All)
         {
@@ -160,7 +150,10 @@ public sealed class Hub : IDisposable
             {
                 Log.Info($"启动时自动应用方案「{profile.Name}」(延迟 {Settings.StartupDelaySeconds}s)");
                 await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(Settings.StartupDelaySeconds, 0, 120))).ConfigureAwait(false);
-                await Engine.ApplyAsync(profile, automatic: true).ConfigureAwait(false);
+                if (Engine.Driver.CanApply(profile))
+                    await Engine.ApplyAsync(profile, automatic: true).ConfigureAwait(false);
+                else
+                    Watchdog.DeferStartup(profile);
             }
         }
         if (Settings.WatchdogEnabled) Watchdog.Start();

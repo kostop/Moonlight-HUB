@@ -37,12 +37,14 @@ public partial class OverviewView : UserControl, IRefreshable
             _driverStateUtc = DateTime.UtcNow;
             try
             {
+                if (!string.IsNullOrEmpty(Hub.Watchdog.AdapterStatus)) return _driverStateText = Hub.Watchdog.AdapterStatus;
                 var s = ParsecVdd.QueryDeviceState();
                 _driverStateText = s.Health switch
                 {
                     ParsecVdd.DeviceHealth.Missing => ParsecVdd.HasBundledSetup ? "驱动未安装 · 虚拟屏页可一键安装" : "驱动未安装",
                     ParsecVdd.DeviceHealth.Ok => "驱动未打开",
-                    ParsecVdd.DeviceHealth.Disabled => "设备已禁用 · 正在启用",
+                    ParsecVdd.DeviceHealth.Disabled => "设备已禁用 · 如需启用请在虚拟屏页重启适配器",
+                    ParsecVdd.DeviceHealth.Unknown => s.Text,
                     _ => ProcessUtil.IsElevated() ? s.Text + " · 正在自动恢复" : s.Text + " · 需要管理员权限恢复"
                 };
             }

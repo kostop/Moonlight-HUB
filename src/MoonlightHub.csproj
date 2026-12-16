@@ -50,6 +50,7 @@
 
   <ItemGroup>
     <AvaloniaResource Include="Assets\**" />
+    <InternalsVisibleTo Include="DisplaySafetyTests" />
   </ItemGroup>
 
   <!-- touch isolation helper (built from moonlight\deskflow\touch\touch_mouse_isolator.cpp, "bridge" mode);

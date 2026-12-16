@@ -42,6 +42,7 @@ internal static class Program
             ("无匹配模式时拒绝隐式刷新率修正", MissingImplicitRefresh)
         };
         ProfileSafetyTests.AddTo(tests);
+        VddRecoveryTests.AddTo(tests);
         PointerSpeedTests.AddTo(tests);
         DisplayDpiTests.AddTo(tests);
         SharedLayoutTests.AddTo(tests);

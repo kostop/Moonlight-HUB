@@ -13,7 +13,7 @@ namespace MoonlightHub.Core;
 /// a page fault on a busy disk can stall), or a managed thread when the DLL is missing.
 /// This replaces the old PowerShell controller, which only pinged every 30 s and therefore lost the display within seconds.
 /// </summary>
-public sealed unsafe class ParsecVdd : IDisposable
+public sealed unsafe class ParsecVdd : IDisposable, IVddDriver
 {
     public static readonly Guid AdapterInterfaceGuid = new("00b41627-04c4-429e-a26e-0265cf50c8fa");
     public const string HardwareId = @"Root\Parsec\VDA";
@@ -145,12 +145,20 @@ public sealed unsafe class ParsecVdd : IDisposable
         Problem,
         /// <summary>Device node exists but was disabled in Device Manager.</summary>
         Disabled,
+        Unknown,
     }
 
-    public sealed record DeviceState(DeviceHealth Health, string InstanceId, uint Status, uint Problem)
+    public sealed record DeviceState(DeviceHealth Health, string InstanceId, uint Status, uint Problem, string? MatchedHardwareId = null)
     {
+        public bool Verified => Health is DeviceHealth.Ok or DeviceHealth.Problem or DeviceHealth.Disabled &&
+            string.Equals(MatchedHardwareId, HardwareId, StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(InstanceId) && !InstanceId.Contains('"') &&
+            InstanceId.StartsWith(@"ROOT\", StringComparison.OrdinalIgnoreCase) &&
+            InstanceId.LastIndexOf('\\') > 5 && !InstanceId.EndsWith('\\');
+
         public string Text => Health switch
         {
+            DeviceHealth.Unknown => "无法确认 Parsec 设备身份",
             DeviceHealth.Missing => "驱动未安装",
             DeviceHealth.Ok => "设备正常",
             DeviceHealth.Disabled => "设备已被禁用",
@@ -164,14 +172,13 @@ public sealed unsafe class ParsecVdd : IDisposable
     }
 
     /// <summary>
-    /// PnP state of the adapter device node, found by hardware id (the instance id is usually ROOT\DISPLAY\0000 but other
-    /// virtual display drivers may have taken that slot). Pure SetupAPI/cfgmgr32: no pnputil process, safe to call every tick.
+    /// 通过硬件 ID 确认设备，只读查询，不依赖可能被其他虚拟显示驱动占用的实例编号。
     /// </summary>
     public static DeviceState QueryDeviceState()
     {
         var guid = Guid.Empty;
         var set = NativeMethods.SetupDiGetClassDevsW(ref guid, null, IntPtr.Zero, NativeMethods.DIGCF_ALLCLASSES | NativeMethods.DIGCF_PRESENT);
-        if (set == IntPtr.Zero || set == new IntPtr(-1)) return new DeviceState(DeviceHealth.Missing, string.Empty, 0, 0);
+        if (set == IntPtr.Zero || set == new IntPtr(-1)) return new DeviceState(DeviceHealth.Unknown, string.Empty, 0, 0);
         try
         {
             var info = new NativeMethods.SP_DEVINFO_DATA { cbSize = (uint)Marshal.SizeOf<NativeMethods.SP_DEVINFO_DATA>() };
@@ -182,18 +189,19 @@ public sealed unsafe class ParsecVdd : IDisposable
                 {
                     if (!NativeMethods.SetupDiGetDeviceRegistryPropertyW(set, ref info, NativeMethods.SPDRP_HARDWAREID, out _, buffer, 4096, out var size) || size < 4) continue;
                     var ids = Marshal.PtrToStringUni(buffer, (int)size / 2) ?? string.Empty;
-                    if (!ids.Split('\0', StringSplitOptions.RemoveEmptyEntries).Any(id => id.Equals(HardwareId, StringComparison.OrdinalIgnoreCase))) continue;
+                    var matchedId = ids.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+                        .FirstOrDefault(id => id.Equals(HardwareId, StringComparison.OrdinalIgnoreCase));
+                    if (matchedId == null) continue;
 
                     var instanceId = string.Empty;
                     if (NativeMethods.SetupDiGetDeviceInstanceIdW(set, ref info, buffer, 2048, out _)) instanceId = Marshal.PtrToStringUni(buffer) ?? string.Empty;
-                    if (NativeMethods.CM_Get_DevNode_Status(out var status, out var problem, info.DevInst, 0) != 0)
-                    {
-                        return new DeviceState(DeviceHealth.Problem, instanceId, 0, 0);
-                    }
+                    if (string.IsNullOrWhiteSpace(instanceId) ||
+                        NativeMethods.CM_Get_DevNode_Status(out var status, out var problem, info.DevInst, 0) != 0)
+                        return new DeviceState(DeviceHealth.Unknown, instanceId, 0, 0);
                     var health = (status & NativeMethods.DN_HAS_PROBLEM) != 0
                         ? (problem == NativeMethods.CM_PROB_DISABLED ? DeviceHealth.Disabled : DeviceHealth.Problem)
                         : (status & NativeMethods.DN_STARTED) != 0 ? DeviceHealth.Ok : DeviceHealth.Problem;
-                    return new DeviceState(health, instanceId, status, problem);
+                    return new DeviceState(health, instanceId, status, problem, matchedId);
                 }
             }
             finally
@@ -215,39 +223,44 @@ public sealed unsafe class ParsecVdd : IDisposable
         catch (Exception ex) { return "unknown: " + ex.Message; }
     }
 
-    /// <summary>
-    /// Restarts the adapter device node (disable/enable through pnputil). Needs administrator rights: when this process
-    /// is elevated it runs directly, otherwise a UAC prompt for an elevated helper copy of the hub appears.
-    /// </summary>
-    public static (bool Ok, string Message) RestartAdapter()
+    bool IVddDriver.Elevated => ProcessUtil.IsElevated();
+    bool IVddDriver.CanInstall => HasBundledSetup;
+    DeviceState IVddDriver.Query() => QueryDeviceState();
+
+    VddResult IVddDriver.Install()
     {
-        if (ProcessUtil.IsElevated())
-        {
-            var code = ElevatedOps.Run(new[] { "restart-parsec-adapter" });
-            return code == 0 ? (true, "适配器已重启") : (false, $"pnputil 退出码 {code}");
-        }
-        var result = ProcessUtil.RunSelfElevated("--elevated restart-parsec-adapter", 90000);
-        return result switch
-        {
-            0 => (true, "适配器已重启"),
-            -1 => (false, "用户取消了 UAC 提示"),
-            -2 => (false, "提权进程超时"),
-            _ => (false, $"提权重启失败，退出码 {result}")
-        };
+        var (ok, message) = InstallDriver();
+        return new(ok, message);
     }
 
-    /// <summary>Restarts the adapter and waits until its device interface is back (caller must be elevated).</summary>
-    public static (bool Ok, string Message) RestartAdapterAndWait(TimeSpan wait)
+    /// <param name="code">保留提权助手或 pnputil 的返回值，断开设备不再按瞬态错误重试。</param>
+    internal static VddResult RestartResult(int code) => new(code == 0, code switch
     {
-        var (ok, msg) = RestartAdapter();
-        if (!ok) return (false, msg);
-        var deadline = DateTime.UtcNow + wait;
+        0 => "适配器已重启",
+        -1 => "用户取消了 UAC 提示或命令超时",
+        -2 => "提权进程超时",
+        1058 => "设备已禁用，未执行自动重启",
+        1167 => "Parsec 设备未连接 (1167)，已暂停自动重启",
+        1168 => "无法确认 Parsec 设备身份，已停止操作",
+        _ => $"重启 Parsec 适配器失败，退出码 {code}"
+    }, code);
+
+    VddResult IVddDriver.Restart(DeviceState device, bool manual)
+    {
+        if (!device.Verified) return RestartResult(1168);
+        var mode = manual ? "manual" : "automatic";
+        var code = ProcessUtil.IsElevated()
+            ? ElevatedOps.Run(["restart-parsec-adapter", device.InstanceId, mode])
+            : ProcessUtil.RunSelfElevated($"--elevated restart-parsec-adapter \"{device.InstanceId}\" {mode}", 90000);
+        var result = RestartResult(code);
+        if (!result.Ok) return result;
+        var deadline = DateTime.UtcNow.AddSeconds(25);
         while (DateTime.UtcNow < deadline)
         {
-            if (IsDriverPresent()) return (true, msg);
+            if (IsDriverPresent()) return result;
             Thread.Sleep(500);
         }
-        return (false, "适配器已重启，但设备接口没有在 " + wait.TotalSeconds + " 秒内出现: " + QueryAdapterStatus());
+        return new(false, "适配器已重启，但设备接口没有在 25 秒内出现: " + QueryAdapterStatus(), code);
     }
 
     /// <summary>The driver installer shipped next to the hub (Parsec's signed parsec-vdd-setup.exe, run with -silent like ParsecVDisplay does).</summary>

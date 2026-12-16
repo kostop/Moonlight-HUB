@@ -5,6 +5,45 @@ namespace MoonlightHub.Core;
 /// <summary>Operations that need administrator rights; the hub re-launches itself with "--elevated &lt;op&gt;".</summary>
 public static class ElevatedOps
 {
+    private static int RunDeviceCommand(string action, string instance)
+    {
+        var (code, output) = ProcessUtil.Run("pnputil.exe", $"{action} \"{instance}\"", 60000);
+        Log.Info($"[elevated] pnputil {action} {instance} => {code}: {output.Replace(Environment.NewLine, " ")}");
+        return code;
+    }
+
+    /// <param name="expectedId">提权前识别出的 Parsec 实例，不能用枚举顺序推断。</param>
+    /// <param name="manual">只有用户明确重启才允许启用原本已禁用的设备。</param>
+    /// <param name="query">每一步操作前重新按硬件 ID 查询，防止热插拔后实例编号被复用。</param>
+    /// <param name="run">对已核实的设备执行命令，保留原始退出码。</param>
+    /// <param name="wait">等待设备重新枚举。</param>
+    internal static int RestartParsecAdapter(string expectedId, bool manual, Func<ParsecVdd.DeviceState> query,
+        Func<string, string, int> run, Action<int> wait)
+    {
+        bool Matches(ParsecVdd.DeviceState device) => device.Verified &&
+            string.Equals(device.InstanceId, expectedId, StringComparison.OrdinalIgnoreCase);
+
+        var state = query();
+        if (!Matches(state)) return 1168;
+        if (state.Health == ParsecVdd.DeviceHealth.Disabled)
+            return manual ? run("/enable-device", state.InstanceId) : 1058;
+
+        var code = run("/restart-device", state.InstanceId);
+        if (code != 0) return code;
+        wait(1500);
+        state = query();
+        if (!Matches(state)) return 1168;
+        if (state.Health == ParsecVdd.DeviceHealth.Ok) return 0;
+        if (state.Health == ParsecVdd.DeviceHealth.Disabled) return 1058;
+
+        // 仅在重启已执行但驱动仍报故障时，尝试原有的禁用/启用恢复。
+        code = run("/disable-device", state.InstanceId);
+        if (code != 0) return code;
+        wait(1500);
+        state = query();
+        return Matches(state) ? run("/enable-device", state.InstanceId) : 1168;
+    }
+
     public static int Run(string[] args)
     {
         if (args.Length == 0) return 1;
@@ -36,26 +75,8 @@ public static class ElevatedOps
                         return ok ? 0 : 2;
                     }
                 case "restart-parsec-adapter":
-                    {
-                        var state = ParsecVdd.QueryDeviceState();
-                        var instance = string.IsNullOrEmpty(state.InstanceId) ? @"ROOT\DISPLAY\0000" : state.InstanceId;
-                        if (state.Health == ParsecVdd.DeviceHealth.Disabled)
-                        {
-                            var (ce, oe) = ProcessUtil.Run("pnputil.exe", $"/enable-device \"{instance}\"", 60000);
-                            Log.Info($"[elevated] pnputil /enable-device => {ce}: {oe.Replace(Environment.NewLine, " ")}");
-                            return ce == 0 ? 0 : 2;
-                        }
-                        var (code, output) = ProcessUtil.Run("pnputil.exe", $"/restart-device \"{instance}\"", 60000);
-                        Log.Info($"[elevated] pnputil /restart-device {instance} => {code}: {output.Replace(Environment.NewLine, " ")}");
-                        // a device with problem code 43 sometimes survives /restart-device: verify and fall back to disable + enable
-                        Thread.Sleep(1500);
-                        if (code == 0 && ParsecVdd.QueryDeviceState().Health == ParsecVdd.DeviceHealth.Ok) return 0;
-                        ProcessUtil.Run("pnputil.exe", $"/disable-device \"{instance}\"", 60000);
-                        Thread.Sleep(1500);
-                        var (code2, output2) = ProcessUtil.Run("pnputil.exe", $"/enable-device \"{instance}\"", 60000);
-                        Log.Info($"[elevated] pnputil disable/enable => {code2}: {output2.Replace(Environment.NewLine, " ")}");
-                        return code2 == 0 ? 0 : 2;
-                    }
+                    return args.Length != 3 ? 1168 : RestartParsecAdapter(args[1], args[2] == "manual",
+                        ParsecVdd.QueryDeviceState, RunDeviceCommand, Thread.Sleep);
                 case "install-parsec-driver":
                     {
                         var (ok, msg) = ParsecVdd.InstallDriver();

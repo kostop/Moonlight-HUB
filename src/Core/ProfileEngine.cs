@@ -23,12 +23,18 @@ public sealed class ProfileEngine
     private readonly SemaphoreSlim _busy = new(1, 1);
     private readonly SemaphoreSlim _contentScaleChanges = new(1, 1);
 
+    internal VddRecovery Driver { get; }
+
     public ProfileEngine(HubSettings settings, HubState state, ParsecVdd vdd, SunshineInstanceManager instances)
+        : this(settings, state, vdd, instances, new VddRecovery(settings, vdd, TimeProvider.System)) { }
+
+    internal ProfileEngine(HubSettings settings, HubState state, ParsecVdd vdd, SunshineInstanceManager instances, VddRecovery driver)
     {
         _settings = settings;
         _state = state;
         _vdd = vdd;
         _instances = instances;
+        Driver = driver;
     }
 
     public bool IsBusy => _busy.CurrentCount == 0;
@@ -439,46 +445,26 @@ public sealed class ProfileEngine
     private ApplyResult ApplyCore(Profile profile, CancellationToken ct, bool automatic)
     {
         var result = new ApplyResult();
-        Step(result, $"开始应用方案「{profile.Name}」({profile.ModeText})");
         try
         {
             var want = profile.VirtualCount;
+            if (want > 0)
+            {
+                var driver = Driver.EnsureReady();
+                if (!driver.Ok) return new ApplyResult { Success = false, Summary = driver.Message };
+            }
+            Step(result, $"开始应用方案「{profile.Name}」({profile.ModeText})");
             var specs = profile.VirtualDisplays.OrderBy(v => v.Slot).Take(want).ToList();
             for (var i = 0; i < specs.Count; i++) specs[i].Slot = i; // slots are always contiguous 0..N-1
             // the physical displays as they are before anything gets plugged (see RestorePhysicalDisplays)
-            var physicalBefore = DisplayManager.Enumerate().Where(d => !d.IsParsec && d.IsReady).ToList();
+            var connected = DisplayManager.Enumerate();
+            var physicalBefore = connected.Where(d => !d.IsParsec && d.IsReady).ToList();
 
             // ---------------------------------------------------------------- 1. driver
-            if (want > 0 || DisplayManager.Enumerate().Any(d => d.IsParsec))
+            // 仅主屏只需清理仍存在的虚拟屏；驱动不可用时不应强行启用或重启它。
+            if (want == 0 && connected.Any(d => d.IsParsec)) _vdd.Open();
+            if (_vdd.IsOpen)
             {
-                if (!_vdd.Open())
-                {
-                    var state = ParsecVdd.QueryDeviceState();
-                    Step(result, $"⚠ Parsec VDD 不可用: {state.Text}，尝试恢复适配器");
-                    if (state.Health == ParsecVdd.DeviceHealth.Missing)
-                    {
-                        result.Success = false;
-                        result.Summary = "Parsec VDD 驱动未安装，请在“虚拟屏”页点击「安装驱动」";
-                        Step(result, "✗ " + result.Summary);
-                        return result;
-                    }
-                    if (!ProcessUtil.IsElevated())
-                    {
-                        result.Success = false;
-                        result.Summary = _vdd.LastError ?? "Parsec VDD 打开失败（需要管理员权限恢复）";
-                        Step(result, "✗ " + result.Summary);
-                        return result;
-                    }
-                    var (driverOk, driverMessage) = ParsecVdd.RestartAdapterAndWait(TimeSpan.FromSeconds(25));
-                    Step(result, (driverOk ? "✓ " : "✗ ") + driverMessage);
-                    if (!driverOk || !_vdd.Open())
-                    {
-                        result.Success = false;
-                        result.Summary = _vdd.LastError ?? driverMessage;
-                        Step(result, "✗ " + result.Summary);
-                        return result;
-                    }
-                }
                 _vdd.PingIntervalMs = _settings.VddPingMs;
                 Step(result, $"Parsec VDD 已连接 (驱动版本 0.{_vdd.Version}), keep-alive 每 {_vdd.PingIntervalMs}ms");
             }
@@ -739,24 +725,6 @@ public sealed class ProfileEngine
             return slots.Count == want && slots.SequenceEqual(Enumerable.Range(0, want));
         }
 
-        // 驱动重启后旧句柄会失效；先重开设备，仍失败再重启适配器。
-        int AddDisplayRecovered()
-        {
-            try { return _vdd.AddDisplay(); }
-            catch (InvalidOperationException ex) when (ex.Message.Contains("Win32 错误 6") ||
-                ex.Message.Contains("Win32 错误 1167") || ex.Message.Contains("Win32 错误 1168") ||
-                ex.Message.Contains("重新打开失败"))
-            {
-                Step(result, "Parsec VDD 句柄失效，重启适配器后重试…");
-                _vdd.Close();
-                var (ok, msg) = ParsecVdd.RestartAdapterAndWait(TimeSpan.FromSeconds(25));
-                Step(result, (ok ? "✓ " : "✗ ") + msg);
-                if (!ok) throw new InvalidOperationException(msg, ex);
-                if (!_vdd.Open()) throw new InvalidOperationException(_vdd.LastError ?? "Parsec VDD 重新打开失败", ex);
-                return _vdd.AddDisplay();
-            }
-        }
-
         if (!SlotsOk(displays))
         {
             if (parsec.Count > want)
@@ -773,7 +741,7 @@ public sealed class ProfileEngine
             for (var i = 0; i < missing; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                var index = AddDisplayRecovered();
+                var index = Driver.AddDisplay();
                 Step(result, $"已请求添加虚拟屏 (驱动返回槽位 {index})");
                 Thread.Sleep(300);
             }
@@ -786,7 +754,7 @@ public sealed class ProfileEngine
                 DisplayManager.WaitFor(l => !l.Any(d => d.IsParsec), TimeSpan.FromSeconds(12));
                 for (var i = 0; i < want; i++)
                 {
-                    AddDisplayRecovered();
+                    Driver.AddDisplay();
                     Thread.Sleep(300);
                 }
                 displays = DisplayManager.WaitFor(SlotsOk, TimeSpan.FromSeconds(25));

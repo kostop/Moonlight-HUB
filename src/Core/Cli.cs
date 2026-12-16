@@ -290,9 +290,9 @@ public static class Cli
                 {
                     if (rest.Count > 0 && rest[0] == "restart")
                     {
-                        var (ok, msg) = ParsecVdd.RestartAdapterAndWait(TimeSpan.FromSeconds(25));
-                        P(msg);
-                        return ok ? 0 : 2;
+                        var result = hub.Engine.Driver.RestartManually();
+                        P(result.Message);
+                        return result.Ok ? 0 : 2;
                     }
                     if (rest.Count > 0 && rest[0] == "install")
                     {
