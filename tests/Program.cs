@@ -52,6 +52,7 @@ internal static class Program
         SunshineLogTests.AddTo(tests);
         DeskflowRuntimeTests.AddTo(tests);
         DeskflowCoreGuardTests.AddTo(tests);
+        FileClipboardBridgeTests.AddTo(tests);
 
         var failed = 0;
         foreach (var (name, run) in tests)

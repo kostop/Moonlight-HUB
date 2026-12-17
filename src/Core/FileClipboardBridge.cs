@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
@@ -5,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
 using System.Text.RegularExpressions;
+using SkiaSharp;
 
 namespace MoonlightHub.Core;
 
@@ -28,6 +30,9 @@ public sealed class FileClipboardPayload
     public List<SharedFileRef> Items { get; set; } = new();
 }
 
+/// <summary>单张图片文件解码后的剪贴板位图数据（同时提供 24 位 DIB 与无损 PNG）。</summary>
+internal sealed record ClipboardImageData(byte[] Dib, byte[] Png);
+
 /// <summary>
 /// 文件快传（Windows ↔ Windows）：本机复制文件时，把文件在本机 SMB 共享里的位置发给对端 Hub；对端把 \\本机地址\共享\路径
 /// 放到剪贴板，粘贴时资源管理器直接从本机拷贝。取代旁路 file-agent 先把整份文件推到对端下载文件夹、再放剪贴板的做法
@@ -40,10 +45,19 @@ public sealed class FileClipboardBridge : IDisposable
     private const uint WM_CLOSE_BRIDGE = 0x8001; // WM_APP + 1
     private const uint WM_RUN = 0x8002;
     private const uint WM_CLIPBOARDUPDATE = 0x031D;
+    private const uint CF_DIB = 8;
     private const uint CF_HDROP = 15;
+    private const long MaxClipboardImageFileBytes = 32L * 1024 * 1024;
+    private const long MaxClipboardImagePixels = 64L * 1024 * 1024;
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan ImageLoadTimeout = TimeSpan.FromSeconds(5);
     private static readonly Regex ShareName = new(@"^[^\\/:*?""<>|\x00-\x1f]{1,80}$", RegexOptions.Compiled);
     private static readonly Regex DownloadDirArg = new(@"--download-dir\s+(""[^""]+""|\S+)", RegexOptions.Compiled);
+    private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"
+    };
+    private static readonly byte[] PngSignature = [0x89, (byte)'P', (byte)'N', (byte)'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
     private readonly DeskflowManager _deskflow;
     private readonly ConcurrentQueue<Action> _work = new();
@@ -52,7 +66,9 @@ public sealed class FileClipboardBridge : IDisposable
     private IntPtr _hwnd;
     private WndProc? _wndProc;
     private uint _preferredDropEffect;
+    private uint _pngFormat;
     private uint _ownSequence;
+    private long _remoteApplyGeneration;
     private string _lastSignature = string.Empty;
     private DateTime _lastSignatureUtc;
     private List<(string Name, string Path)>? _shares;
@@ -101,6 +117,7 @@ public sealed class FileClipboardBridge : IDisposable
             RegisterClassEx(ref wc);
             _hwnd = CreateWindowEx(0, ClassName, "Moonlight Hub file clipboard", 0, 0, 0, 0, 0, new IntPtr(-3), IntPtr.Zero, module, IntPtr.Zero);
             _preferredDropEffect = RegisterClipboardFormat("Preferred DropEffect");
+            _pngFormat = RegisterClipboardFormat("PNG");
             // the hub runs elevated; the notification comes from the system, but allow it explicitly anyway
             if (_hwnd != IntPtr.Zero) ChangeWindowMessageFilterEx(_hwnd, WM_CLIPBOARDUPDATE, 1, IntPtr.Zero);
             listening = _hwnd != IntPtr.Zero && AddClipboardFormatListener(_hwnd);
@@ -222,6 +239,12 @@ public sealed class FileClipboardBridge : IDisposable
             Log.Info($"文件快传: 忽略旁路传输刚收到并放到剪贴板的 {Path.GetFileName(paths[0])}");
             return;
         }
+        // 微信输入法跨设备剪贴板会在图片同步约 1 秒后把图片落盘到 ClipboardTmp 并回写 CF_HDROP，不能再发回对端覆盖图片位图
+        if (IsTransientClipboardCache(paths))
+        {
+            Log.Info($"文件快传: 忽略输入法剪贴板缓存文件 {Path.GetFileName(paths[0])}");
+            return;
+        }
 
         var payload = new FileClipboardPayload { Screen = _deskflow.LocalScreenName };
         foreach (var path in paths)
@@ -318,6 +341,7 @@ public sealed class FileClipboardBridge : IDisposable
         if (payload.Items.Count is 0 or > 2000) return (false, "文件列表为空或过长");
         if (payload.Items.Any(i => i.Locations.Count == 0 || i.Locations.Any(l => !ShareName.IsMatch(l.Share) || !ValidSharePath(l.Path))))
             return (false, "文件位置无效");
+        var generation = Interlocked.Increment(ref _remoteApplyGeneration);
         var host = source.ToString();
         var sender = string.IsNullOrWhiteSpace(payload.Screen) ? host : payload.Screen;
 
@@ -341,10 +365,206 @@ public sealed class FileClipboardBridge : IDisposable
             paths.Add($@"\\{host}\{location.Share}" + (location.Path.Length > 0 ? @"\" + location.Path : string.Empty));
         }
 
-        if (!await OnWindowThread(() => SetFileDrop(paths)).ConfigureAwait(false)) return (false, "本机剪贴板被占用");
+        ClipboardImageData? image = null;
+        if (paths.Count == 1 && IsSupportedImageFile(paths[0]))
+            image = await TryLoadImageAsync(paths[0]).ConfigureAwait(false);
+        if (Volatile.Read(ref _remoteApplyGeneration) != generation)
+            return (true, "已有更新的文件剪贴板请求，跳过旧项");
+
+        if (!await OnWindowThread(() => SetFileDrop(paths, image)).ConfigureAwait(false)) return (false, "本机剪贴板被占用");
         var what = paths.Count == 1 ? payload.Items[0].Name : $"{paths.Count} 项";
-        Report($"{sender} 复制的 {what} 已放到剪贴板，粘贴时直接从 {sender} 拷贝", warning: false);
+        Report($"{sender} 复制的 {what} 已放到剪贴板{(image != null ? "（含图片位图）" : string.Empty)}，粘贴时直接从 {sender} 拷贝", warning: false);
         return (true, $"已放到剪贴板（{what}）");
+    }
+
+    /// <summary>判断剪贴板路径是否全部来自微信输入法等临时缓存目录，避免把回写的临时文件当作普通文件发回对端。</summary>
+    /// <param name="paths">本机剪贴板里的文件路径列表</param>
+    internal static bool IsTransientClipboardCache(IReadOnlyList<string> paths)
+    {
+        if (paths.Count == 0) return false;
+        foreach (var raw in paths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            var normalized = raw.Replace('/', '\\');
+            if (!normalized.Contains(@"\WeType\ClipboardTmp\", StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>判断路径扩展名是否属于可附带剪贴板位图的常见图片格式。</summary>
+    /// <param name="path">文件路径</param>
+    internal static bool IsSupportedImageFile(string path) =>
+        !string.IsNullOrWhiteSpace(path) && ImageExtensions.Contains(Path.GetExtension(path));
+
+    /// <summary>从单个图片文件异步读取并构造剪贴板位图，超时或解码失败时回退为纯文件引用。</summary>
+    /// <param name="path">待读取的图片文件 UNC 或本地路径</param>
+    private static async Task<ClipboardImageData?> TryLoadImageAsync(string path)
+    {
+        var load = Task.Run(() =>
+        {
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length <= 0 || info.Length > MaxClipboardImageFileBytes) return null;
+                return BuildClipboardImage(File.ReadAllBytes(path));
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"文件快传: 读取图片位图失败，回退为仅文件引用（{Path.GetFileName(path)}）: {ex.Message}");
+                return null;
+            }
+        });
+        if (await Task.WhenAny(load, Task.Delay(ImageLoadTimeout)).ConfigureAwait(false) != load)
+        {
+            Log.Warn($"文件快传: 读取图片位图超时，回退为仅文件引用（{Path.GetFileName(path)}）");
+            return null;
+        }
+        return await load.ConfigureAwait(false);
+    }
+
+    /// <summary>将图片文件字节解码为 Windows 剪贴板可用的 24 位 CF_DIB 与 PNG 数据。</summary>
+    /// <param name="fileBytes">图片文件原始字节</param>
+    internal static ClipboardImageData? BuildClipboardImage(byte[] fileBytes)
+    {
+        if (fileBytes.Length == 0 || fileBytes.Length > MaxClipboardImageFileBytes) return null;
+        using var data = SKData.CreateCopy(fileBytes);
+        using var codec = SKCodec.Create(data);
+        if (codec == null) return null;
+        var info = codec.Info;
+        if (info.Width <= 0 || info.Height <= 0 || (long)info.Width * info.Height > MaxClipboardImagePixels) return null;
+
+        using var decoded = new SKBitmap(new SKImageInfo(info.Width, info.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        var decodeResult = codec.GetPixels(decoded.Info, decoded.GetPixels());
+        if (decodeResult is not (SKCodecResult.Success or SKCodecResult.IncompleteInput)) return null;
+
+        using var oriented = ApplyOrientation(decoded, codec.EncodedOrigin);
+        var bitmap = oriented ?? decoded;
+
+        byte[]? pngBytes;
+        if (HasPngSignature(fileBytes) && codec.EncodedOrigin == SKEncodedOrigin.TopLeft)
+        {
+            pngBytes = fileBytes;
+        }
+        else
+        {
+            using var skImage = SKImage.FromBitmap(bitmap);
+            using var encoded = skImage.Encode(SKEncodedImageFormat.Png, 100);
+            pngBytes = encoded?.ToArray();
+        }
+        if (pngBytes == null || pngBytes.Length == 0) return null;
+
+        var dibBytes = EncodeBitmapToDib24(bitmap);
+        return dibBytes == null ? null : new ClipboardImageData(dibBytes, pngBytes);
+    }
+
+    /// <param name="bytes">文件原始字节</param>
+    private static bool HasPngSignature(byte[] bytes) =>
+        bytes.Length >= PngSignature.Length && bytes.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature);
+
+    /// <summary>按 EXIF 方向信息旋转或翻转位图；TopLeft 方向直接返回 null 复用原图。</summary>
+    /// <param name="source">解码后的原始位图</param>
+    /// <param name="origin">图片的 EXIF 方向标记</param>
+    private static SKBitmap? ApplyOrientation(SKBitmap source, SKEncodedOrigin origin)
+    {
+        if (origin == SKEncodedOrigin.TopLeft) return null;
+        var swap = origin is SKEncodedOrigin.LeftTop or SKEncodedOrigin.RightTop or SKEncodedOrigin.RightBottom or SKEncodedOrigin.LeftBottom;
+        var target = new SKBitmap(new SKImageInfo(swap ? source.Height : source.Width, swap ? source.Width : source.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
+        using var canvas = new SKCanvas(target);
+        switch (origin)
+        {
+            case SKEncodedOrigin.TopRight:
+                canvas.Scale(-1, 1);
+                canvas.Translate(-source.Width, 0);
+                break;
+            case SKEncodedOrigin.BottomRight:
+                canvas.RotateDegrees(180);
+                canvas.Translate(-source.Width, -source.Height);
+                break;
+            case SKEncodedOrigin.BottomLeft:
+                canvas.Scale(1, -1);
+                canvas.Translate(0, -source.Height);
+                break;
+            case SKEncodedOrigin.LeftTop:
+                canvas.Scale(-1, 1);
+                canvas.RotateDegrees(90);
+                break;
+            case SKEncodedOrigin.RightTop:
+                canvas.Translate(source.Height, 0);
+                canvas.RotateDegrees(90);
+                break;
+            case SKEncodedOrigin.RightBottom:
+                canvas.Translate(source.Height, source.Width);
+                canvas.Scale(-1, 1);
+                canvas.RotateDegrees(270);
+                break;
+            case SKEncodedOrigin.LeftBottom:
+                canvas.Translate(0, source.Width);
+                canvas.RotateDegrees(270);
+                break;
+            default:
+                target.Dispose();
+                return null;
+        }
+        canvas.DrawBitmap(source, 0, 0);
+        canvas.Flush();
+        return target;
+    }
+
+    /// <summary>将 BGRA8888 位图编码为自底向上 24 位 BGR 的标准 BITMAPINFOHEADER CF_DIB（透明像素白底合成）。</summary>
+    /// <param name="bitmap">待编码的 BGRA8888 位图</param>
+    private static byte[]? EncodeBitmapToDib24(SKBitmap bitmap)
+    {
+        var width = bitmap.Width;
+        var height = bitmap.Height;
+        if (width <= 0 || height <= 0) return null;
+        var stride = checked(((width * 3) + 3) & ~3);
+        var imageSize = checked(stride * height);
+        const int headerSize = 40;
+        var dib = new byte[headerSize + imageSize];
+        BinaryPrimitives.WriteInt32LittleEndian(dib.AsSpan(0, 4), headerSize);
+        BinaryPrimitives.WriteInt32LittleEndian(dib.AsSpan(4, 4), width);
+        BinaryPrimitives.WriteInt32LittleEndian(dib.AsSpan(8, 4), height);
+        BinaryPrimitives.WriteInt16LittleEndian(dib.AsSpan(12, 2), 1);
+        BinaryPrimitives.WriteInt16LittleEndian(dib.AsSpan(14, 2), 24);
+        BinaryPrimitives.WriteInt32LittleEndian(dib.AsSpan(16, 4), 0); // BI_RGB
+        BinaryPrimitives.WriteInt32LittleEndian(dib.AsSpan(20, 4), imageSize);
+
+        var src = bitmap.GetPixelSpan();
+        var srcRowBytes = bitmap.RowBytes;
+        for (var y = 0; y < height; y++)
+        {
+            var srcRow = y * srcRowBytes;
+            var dstRow = headerSize + (height - 1 - y) * stride;
+            for (var x = 0; x < width; x++)
+            {
+                var sp = srcRow + x * 4;
+                var dp = dstRow + x * 3;
+                var b = src[sp];
+                var g = src[sp + 1];
+                var r = src[sp + 2];
+                var a = src[sp + 3];
+                if (a == 255)
+                {
+                    dib[dp] = b;
+                    dib[dp + 1] = g;
+                    dib[dp + 2] = r;
+                }
+                else if (a == 0)
+                {
+                    dib[dp] = 255;
+                    dib[dp + 1] = 255;
+                    dib[dp + 2] = 255;
+                }
+                else
+                {
+                    var inv = 255 - a;
+                    dib[dp] = (byte)((b * a + 255 * inv + 127) / 255);
+                    dib[dp + 1] = (byte)((g * a + 255 * inv + 127) / 255);
+                    dib[dp + 2] = (byte)((r * a + 255 * inv + 127) / 255);
+                }
+            }
+        }
+        return dib;
     }
 
     /// <param name="path">共享内的相对路径：不能是绝对路径，也不能含 .. 或盘符</param>
@@ -415,9 +635,10 @@ public sealed class FileClipboardBridge : IDisposable
         }
     }
 
-    /// <summary>Replaces the clipboard with a file list (CF_HDROP, "copy" drop effect) and remembers the change as our own.</summary>
+    /// <summary>Replaces the clipboard with a file list (CF_HDROP, "copy" drop effect) and optional image bitmap formats, remembering the change as our own.</summary>
     /// <param name="paths">要放到剪贴板的 UNC 路径</param>
-    private bool SetFileDrop(List<string> paths)
+    /// <param name="image">单个图片文件对应的可选 CF_DIB / PNG 位图数据</param>
+    private bool SetFileDrop(List<string> paths, ClipboardImageData? image = null)
     {
         const int header = 20; // DROPFILES: pFiles, pt.x, pt.y, fNC, fWide
         var text = Encoding.Unicode.GetBytes(string.Join("\0", paths) + "\0\0");
@@ -430,6 +651,8 @@ public sealed class FileClipboardBridge : IDisposable
             }
             var drop = GlobalAlloc(0x0002, (UIntPtr)(header + text.Length)); // GMEM_MOVEABLE
             var effect = GlobalAlloc(0x0002, (UIntPtr)4);
+            var dib = image?.Dib is { Length: > 0 } dibBytes ? AllocGlobalBytes(dibBytes) : IntPtr.Zero;
+            var png = image?.Png is { Length: > 0 } pngBytes && _pngFormat != 0 ? AllocGlobalBytes(pngBytes) : IntPtr.Zero;
             try
             {
                 if (drop == IntPtr.Zero || effect == IntPtr.Zero) return false;
@@ -446,17 +669,43 @@ public sealed class FileClipboardBridge : IDisposable
                 EmptyClipboard();
                 if (SetClipboardData(CF_HDROP, drop) != IntPtr.Zero) drop = IntPtr.Zero; // owned by the clipboard now
                 if (_preferredDropEffect != 0 && SetClipboardData(_preferredDropEffect, effect) != IntPtr.Zero) effect = IntPtr.Zero;
+                if (dib != IntPtr.Zero && SetClipboardData(CF_DIB, dib) != IntPtr.Zero) dib = IntPtr.Zero;
+                if (png != IntPtr.Zero && _pngFormat != 0 && SetClipboardData(_pngFormat, png) != IntPtr.Zero) png = IntPtr.Zero;
                 return drop == IntPtr.Zero;
             }
             finally
             {
                 if (drop != IntPtr.Zero) GlobalFree(drop);
                 if (effect != IntPtr.Zero) GlobalFree(effect);
+                if (dib != IntPtr.Zero) GlobalFree(dib);
+                if (png != IntPtr.Zero) GlobalFree(png);
                 CloseClipboard();
                 _ownSequence = GetClipboardSequenceNumber();
             }
         }
         return false;
+    }
+
+    /// <param name="bytes">要复制到全局可移动内存的字节数据</param>
+    private static IntPtr AllocGlobalBytes(byte[] bytes)
+    {
+        var handle = GlobalAlloc(0x0002, (UIntPtr)bytes.Length);
+        if (handle == IntPtr.Zero) return IntPtr.Zero;
+        var ptr = GlobalLock(handle);
+        if (ptr == IntPtr.Zero)
+        {
+            GlobalFree(handle);
+            return IntPtr.Zero;
+        }
+        try
+        {
+            Marshal.Copy(bytes, 0, ptr, bytes.Length);
+            return handle;
+        }
+        finally
+        {
+            GlobalUnlock(handle);
+        }
     }
 
     /// <param name="message">状态说明</param>
