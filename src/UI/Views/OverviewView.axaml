@@ -7,30 +7,30 @@
             <UniformGrid x:Name="StatusTiles" Columns="4" Margin="-6,0,-6,-8">
                 <Border Classes="card" Margin="6,0,6,8" Padding="18" MinHeight="112">
                     <StackPanel>
-                        <TextBlock Text="虚拟副屏" Classes="muted" />
-                        <TextBlock x:Name="TileVdd" Text="—" FontSize="24" FontWeight="SemiBold" Margin="0,7,0,4" />
-                        <TextBlock x:Name="TileVddSub" Text="" Classes="muted" TextWrapping="Wrap" />
+                        <TextBlock Text="画面与虚拟屏" Classes="muted" />
+                        <TextBlock x:Name="TileDisplay" Text="—" FontSize="22" FontWeight="SemiBold" Margin="0,7,0,4" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="TileDisplaySub" Text="" Classes="muted" TextWrapping="Wrap" />
                     </StackPanel>
                 </Border>
                 <Border Classes="card" Margin="6,0,6,8" Padding="18" MinHeight="112">
                     <StackPanel>
-                        <TextBlock Text="Sunshine 实例" Classes="muted" />
-                        <TextBlock x:Name="TileInstances" Text="—" FontSize="24" FontWeight="SemiBold" Margin="0,7,0,4" />
+                        <TextBlock Text="串流服务" Classes="muted" />
+                        <TextBlock x:Name="TileInstances" Text="—" FontSize="22" FontWeight="SemiBold" Margin="0,7,0,4" />
                         <TextBlock x:Name="TileInstancesSub" Text="" Classes="muted" TextWrapping="Wrap" />
                     </StackPanel>
                 </Border>
                 <Border Classes="card" Margin="6,0,6,8" Padding="18" MinHeight="112">
                     <StackPanel>
-                        <TextBlock Text="客户端连接" Classes="muted" />
-                        <TextBlock x:Name="TileClients" Text="—" FontSize="24" FontWeight="SemiBold" Margin="0,7,0,4" />
-                        <TextBlock x:Name="TileClientsSub" Text="" Classes="muted" TextWrapping="Wrap" />
+                        <TextBlock Text="键鼠互联" Classes="muted" />
+                        <TextBlock x:Name="TileInput" Text="—" FontSize="22" FontWeight="SemiBold" Margin="0,7,0,4" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="TileInputSub" Text="" Classes="muted" TextWrapping="Wrap" />
                     </StackPanel>
                 </Border>
                 <Border Classes="card" Margin="6,0,6,8" Padding="18" MinHeight="112">
                     <StackPanel>
-                        <TextBlock Text="守护状态" Classes="muted" />
-                        <TextBlock x:Name="TileWatchdog" Text="—" FontSize="24" FontWeight="SemiBold" Margin="0,7,0,4" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" />
-                        <TextBlock x:Name="TileWatchdogSub" Text="" Classes="muted" TextWrapping="Wrap" />
+                        <TextBlock Text="统一信任" Classes="muted" />
+                        <TextBlock x:Name="TileTrust" Text="—" FontSize="22" FontWeight="SemiBold" FontFamily="{StaticResource MonoFont}" Margin="0,7,0,4" />
+                        <TextBlock x:Name="TileTrustSub" Text="" Classes="muted" TextWrapping="Wrap" />
                     </StackPanel>
                 </Border>
             </UniformGrid>
@@ -38,9 +38,12 @@
             <Border Grid.Row="2" Classes="card" Margin="0" Padding="18">
                 <Grid RowDefinitions="Auto,*">
                     <DockPanel Margin="0,0,0,12">
-                        <Button DockPanel.Dock="Right" Content="调整布局" Classes="ghost" Click="GoDisplays_Click" Margin="12,0,0,0" VerticalAlignment="Center" />
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <Button Content="6 位牵手" Classes="primary" Click="GoDevices_Click" />
+                            <Button Content="调整布局" Classes="ghost" Click="GoScreens_Click" />
+                        </StackPanel>
                         <StackPanel>
-                            <TextBlock Text="当前桌面布局" Classes="h2" VerticalAlignment="Center" />
+                            <TextBlock Text="共享桌面布局" Classes="h2" VerticalAlignment="Center" />
                             <TextBlock x:Name="LayoutSummary" Text="正在读取屏幕布局…" Classes="muted" TextWrapping="Wrap" Margin="0,4,0,0" />
                         </StackPanel>
                     </DockPanel>
@@ -54,11 +57,11 @@
                         <Button DockPanel.Dock="Right" Content="全部日志" Classes="ghost" Click="GoLogs_Click" Margin="12,0,0,0" />
                         <TextBlock Text="最近动态" Classes="h2" VerticalAlignment="Center" />
                     </DockPanel>
-                    <ScrollViewer Grid.Row="1" Margin="0,10,0,0" MaxHeight="174" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <ScrollViewer Grid.Row="1" Margin="0,10,0,0" MaxHeight="168" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                         <ItemsControl x:Name="Activity" HorizontalAlignment="Stretch">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid ColumnDefinitions="64,50,*" Margin="0,0,0,9">
+                                    <Grid ColumnDefinitions="64,50,*" Margin="0,0,0,8">
                                         <TextBlock Text="{Binding TimeText}" Classes="muted" FontSize="12" />
                                         <TextBlock Grid.Column="1" Text="{Binding LevelText}" Classes="muted" FontSize="12" />
                                         <TextBlock Grid.Column="2" Text="{Binding Message}" FontSize="12" MaxLines="2" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Message}" />

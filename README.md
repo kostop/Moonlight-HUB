@@ -64,12 +64,15 @@ ISCC.exe ..\installer\MoonlightHub.iss
 
 | 目录 | 内容 |
 | --- | --- |
-| `src/` | Avalonia 应用源码（Core = 驱动/显示/键鼠/Sunshine/守护逻辑，UI = 界面） |
+| `docs/` | 架构说明（[docs/architecture.md](docs/architecture.md)）与历史版本发布说明（`docs/releases/`） |
+| `src/Core/` | 分领域核心：`Platform` / `Trust`（统一密钥与 6 位牵手）/ `Display` / `VirtualDisplay`（驱动无关虚拟屏）/ `Streaming` / `Input`（内置原生加密键鼠与剪贴板，`Legacy/` 隔离旧版 Deskflow 兼容层） |
+| `src/UI/` | 精简 5 栏界面：`Views/`（概览、屏幕与投屏、键鼠与剪贴板、设备与牵手、系统）、`Windows/`、`Controls/` |
+| `tests/` | 与 Core 分层对应的零原生调用单元测试（`Trust/` / `Input/` / `Display/` / `VirtualDisplay/` / `Streaming/`） |
 | `installer/` | Inno Setup 脚本 |
-| `tools/` | `update-hub.ps1` 热更新、`bundle-runtime.ps1` 嵌入键鼠/Sunshine/驱动、`organize-folder.ps1` 工作区整理 |
-| `sunshine-patches/` | 定制 Sunshine 的补丁与说明 |
-| `deskflow-patches/` | 随附 Deskflow 核心的固定版本、完整补丁、构建和回归入口 |
-| `native/deskflow-touch/` | Hub 的触摸过滤、包装器与键盘释放适配源码 |
+| `tools/` | `update-hub.ps1` 热更新、`bundle-runtime.ps1` 嵌入运行时、`organize-folder.ps1` 工作区整理 |
+| `sunshine-patches/` | 随附 Sunshine 定制补丁与说明 |
+| `deskflow-patches/` | 兼容键鼠核心的固定版本、完整补丁、构建和回归入口 |
+| `native/` | 原生 C/C++ 辅助组件（`vdd-keepalive/`、`deskflow-touch/`） |
 
 ## 原理简述
 

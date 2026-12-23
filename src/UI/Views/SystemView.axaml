@@ -1,0 +1,19 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="MoonlightHub.UI.Views.SystemView">
+    <DockPanel>
+        <Border DockPanel.Dock="Top" Classes="segbar">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+                <RadioButton x:Name="TabSettings" Classes="seg" GroupName="sys_tab" Content="常规设置" IsChecked="True" IsCheckedChanged="Tab_Changed" />
+                <RadioButton x:Name="TabTools" Classes="seg" GroupName="sys_tab" Content="实用工具" IsCheckedChanged="Tab_Changed" />
+                <RadioButton x:Name="TabLogs" Classes="seg" GroupName="sys_tab" Content="运行日志" IsCheckedChanged="Tab_Changed" />
+            </StackPanel>
+        </Border>
+
+        <Grid>
+            <ContentControl x:Name="SettingsHost" IsVisible="True" />
+            <ContentControl x:Name="ToolsHost" IsVisible="False" />
+            <ContentControl x:Name="LogsHost" IsVisible="False" />
+        </Grid>
+    </DockPanel>
+</UserControl>

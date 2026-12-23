@@ -322,6 +322,53 @@ public static class Cli
                 var scaleReply = PeerLink.RequestContentScaleAsync("127.0.0.1", screen - 1, percent).GetAwaiter().GetResult();
                 P(scaleReply.Message);
                 return scaleReply.Ok ? 0 : 2;
+            case "trust":
+                {
+                    var sub = rest.Count > 0 ? rest[0].ToLowerInvariant() : "status";
+                    if (sub == "rotate")
+                    {
+                        var fp = hub.Trust.RotateMasterKey();
+                        P($"已轮换本机统一主密钥，新指纹: {fp}");
+                        return 0;
+                    }
+                    if (sub == "sync-streaming")
+                    {
+                        var (merged, updated) = hub.SyncStreamingTrustSilently();
+                        P($"已同步 {merged} 台投屏设备信任（更新 {updated} 个通道）");
+                        return 0;
+                    }
+                    P($"节点: {hub.Trust.DisplayName} ({hub.Trust.NodeId})");
+                    P($"统一密钥指纹: {hub.Trust.KeyFingerprint}");
+                    P($"虚拟屏后端: {hub.VirtualDisplays.ActiveBackendName}");
+                    P($"键鼠引擎: {hub.Input.EngineMode}");
+                    var peers = hub.Trust.Peers;
+                    P($"已牵手电脑 ({peers.Count}):");
+                    foreach (var p in peers)
+                        P($"  {p.Name} ({p.Os})  {p.Host}  指纹={p.KeyFingerprint}");
+                    return 0;
+                }
+
+            case "handshake":
+                {
+                    if (rest.Count == 0)
+                    {
+                        P("用法: handshake join <对端IP> <6位牵手码> | handshake join <mhub://IP:码>");
+                        return 1;
+                    }
+                    if (rest[0].Equals("join", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string host, code;
+                        if (rest.Count == 2 && HandshakeService.TryParseInvite(rest[1], out host, out code)) { }
+                        else if (rest.Count >= 3) { host = rest[1]; code = rest[2]; }
+                        else { P("用法: handshake join <对端IP> <6位牵手码>"); return 1; }
+                        var (ok, msg, _) = hub.Handshake.JoinPeerAsync(host, code).GetAwaiter().GetResult();
+                        P(msg);
+                        return ok ? 0 : 2;
+                    }
+                    P("用法: handshake join <对端IP> <6位牵手码>");
+                    return 1;
+                }
+
             case "deskflow":
                 return DeskflowCommand(hub, rest);
 
@@ -586,6 +633,7 @@ public static class Cli
         P("  instances | start <id> | stop <id> | restart <id> | config <id> [output_id] | serverinfo <id>");
         P("  creds <id> <用户> <密码> | auth-test <id> | pair <id> <PIN> [名称] | clients <id>");
         P("  takeover | restore | autostart [on|off] | topology extend|clone|internal|external");
+        P("  trust [status|rotate|sync-streaming] | handshake join <对端IP> <6位牵手码>");
         P("  deskflow [status] | deskflow server|client [对端IP] [--local] | deskflow off | deskflow peer [IP] | deskflow layout | deskflow takeover|restore | deskflow link on|off");
         P("  shutdown  (让运行中的 Hub 退出但保留虚拟屏；配合 MoonlightHub.exe --minimized --replace 做无中断更新)");
     }

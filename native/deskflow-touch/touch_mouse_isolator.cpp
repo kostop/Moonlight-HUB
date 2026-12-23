@@ -23,6 +23,7 @@ constexpr UINT kReleaseDeskflowKeyboardMessage = WM_APP + 24;
 constexpr UINT kDeskflowKeyMessage = WM_APP + 0x0012;
 constexpr WORD kDeskflowReleaseKey = VK_F24;
 constexpr ULONGLONG kTouchSequenceGapMs = 250;
+constexpr ULONGLONG kTouchRouteFreshMs = 2000;
 constexpr DWORD kStateVersion = 15;
 constexpr DWORD kTouchRouteVersion = 1;
 
@@ -50,9 +51,11 @@ struct alignas(8) SharedState {
 struct touch_mouse_bridge_state_t {
   bool active {};
   bool non_client {};
+  bool caption_button {};
   HWND target_window {};
   HWND root_window {};
   LRESULT hit_test {HTCLIENT};
+  POINT down_point {};
   WPARAM pressed_buttons {};
   bool snapped {};      // second press of a double tap: kept on the first tap's point
   POINT snap_point {};
@@ -349,7 +352,7 @@ bool current_touch_route_point(POINT &point) {
     const LONG sequence_after = InterlockedCompareExchange(&g_touch_route_state->sequence, 0, 0);
     const auto now = GetTickCount64();
     if (sequence_before != 0 && sequence_before == sequence_after && update_tick <= now &&
-        now - update_tick <= kTouchSequenceGapMs) {
+        now - update_tick <= kTouchRouteFreshMs) {
       point = {x, y};
       return true;
     }
@@ -436,6 +439,49 @@ bool is_non_client_hit_test(LRESULT hit_test) {
   return hit_test != HTCLIENT && hit_test != HTNOWHERE && hit_test != HTERROR && hit_test != HTTRANSPARENT;
 }
 
+bool is_caption_button_hit_test(LRESULT hit_test) {
+  return hit_test == HTMINBUTTON || hit_test == HTMAXBUTTON || hit_test == HTCLOSE;
+}
+
+bool query_effective_hit_test(HWND target_window, HWND root_window, POINT physical_point, LRESULT &hit_test) {
+  LRESULT deep_ht = HTNOWHERE;
+  if (target_window != root_window && query_hit_test(target_window, physical_point, deep_ht) &&
+      deep_ht != HTTRANSPARENT && deep_ht != HTNOWHERE) {
+    hit_test = deep_ht;
+    return true;
+  }
+  return query_hit_test(root_window, physical_point, hit_test);
+}
+
+bool invoke_caption_button_syscommand(HWND root_window, LRESULT hit_test, POINT physical_point) {
+  if (root_window == nullptr || !IsWindow(root_window)) {
+    return false;
+  }
+  WPARAM command = 0;
+  switch (hit_test) {
+    case HTMINBUTTON:
+      command = SC_MINIMIZE;
+      break;
+    case HTMAXBUTTON:
+      command = IsZoomed(root_window) ? SC_RESTORE : SC_MAXIMIZE;
+      break;
+    case HTCLOSE:
+      command = SC_CLOSE;
+      break;
+    default:
+      return false;
+  }
+  POINT target_screen_point {};
+  if (!physical_to_target_screen(root_window, physical_point, target_screen_point)) {
+    return false;
+  }
+  if (PostMessageW(root_window, WM_SYSCOMMAND, command, MAKELPARAM(target_screen_point.x, target_screen_point.y))) {
+    return true;
+  }
+  set_last_error_state(GetLastError());
+  return false;
+}
+
 bool begin_touch_mouse_bridge(POINT point) {
   reset_touch_mouse_bridge(true);
   const HWND target_window = deepest_window_at(point);
@@ -449,12 +495,14 @@ bool begin_touch_mouse_bridge(POINT point) {
     return false;
   }
   LRESULT hit_test = HTCLIENT;
-  query_hit_test(root_window, point, hit_test);
+  query_effective_hit_test(target_window, root_window, point, hit_test);
   g_touch_mouse_bridge.active = true;
   g_touch_mouse_bridge.non_client = is_non_client_hit_test(hit_test);
+  g_touch_mouse_bridge.caption_button = is_caption_button_hit_test(hit_test);
   g_touch_mouse_bridge.target_window = target_window;
   g_touch_mouse_bridge.root_window = root_window;
   g_touch_mouse_bridge.hit_test = hit_test;
+  g_touch_mouse_bridge.down_point = point;
   return true;
 }
 
@@ -584,7 +632,7 @@ touch_tap_t g_last_tap;
 // within SM_CXDOUBLECLK = 4 px) never saw a double click (2026-10-10). A second tap of the same button on the same
 // window within the double-click time and a finger-sized distance is posted at the first tap's point, as a double click
 // where the class asks for one.
-constexpr int kDoubleTapToleranceDip = 24;  // about 6 mm: the mouse's 4 px are far too tight for a finger
+constexpr int kDoubleTapToleranceDip = 10;  // tight enough that adjacent small tray/caption buttons never snap back
 
 LONG double_tap_tolerance(POINT physical_point) {
   UINT dpi_x = USER_DEFAULT_SCREEN_DPI;
@@ -668,8 +716,14 @@ bool bridge_promoted_touch_mouse(WPARAM message, const MSLLHOOKSTRUCT &mouse, PO
     }
     const POINT press_point = double_click ? g_last_tap.point : point;
     // a double click ends the pair (a third tap starts a new one); any other tap may be the first of one
-    g_last_tap = double_click ? touch_tap_t {}
-                              : touch_tap_t {true, message, mouse.time, point, g_touch_mouse_bridge.target_window};
+    g_last_tap = (double_click || g_touch_mouse_bridge.caption_button)
+                     ? touch_tap_t {}
+                     : touch_tap_t {true, message, mouse.time, point, g_touch_mouse_bridge.target_window};
+    if (g_touch_mouse_bridge.caption_button && message == WM_LBUTTONDOWN) {
+      g_touch_mouse_bridge.pressed_buttons |= mouse_button_mask(message, mouse);
+      record_bridge_result(true, false);
+      return true;
+    }
     const bool moved = post_touch_mouse_bridge_message(
         WM_MOUSEMOVE, WM_NCMOUSEMOVE, 0, static_cast<WPARAM>(g_touch_mouse_bridge.hit_test), press_point);
     g_touch_mouse_bridge.pressed_buttons |= mouse_button_mask(message, mouse);
@@ -687,6 +741,25 @@ bool bridge_promoted_touch_mouse(WPARAM message, const MSLLHOOKSTRUCT &mouse, PO
     }
     const POINT release_point = bridged_point(point);
     g_touch_mouse_bridge.pressed_buttons &= ~mouse_button_mask(message, mouse);
+    if (g_touch_mouse_bridge.caption_button && message == WM_LBUTTONUP) {
+      const HWND root_window = g_touch_mouse_bridge.root_window;
+      const HWND target_window = g_touch_mouse_bridge.target_window;
+      const LRESULT expected_ht = g_touch_mouse_bridge.hit_test;
+      const POINT down_point = g_touch_mouse_bridge.down_point;
+      if (g_touch_mouse_bridge.pressed_buttons == 0) {
+        reset_touch_mouse_bridge(false);
+      }
+      LRESULT release_ht = HTNOWHERE;
+      const bool same_button =
+          query_effective_hit_test(target_window, root_window, release_point, release_ht) &&
+          release_ht == expected_ht;
+      const bool near_press = within(down_point, release_point, double_tap_tolerance(down_point) * 2);
+      const bool ok = (same_button || near_press)
+                          ? invoke_caption_button_syscommand(root_window, expected_ht, release_point)
+                          : true;
+      record_bridge_result(ok, !ok);
+      return ok;
+    }
     const bool released = post_touch_mouse_bridge_message(
         static_cast<UINT>(message), non_client_button_message(message), client_button_w_param(message, mouse),
         non_client_button_w_param(message, mouse), release_point);
@@ -739,17 +812,22 @@ LRESULT CALLBACK low_level_mouse_proc(int code, WPARAM message, LPARAM data) {
 
   const auto *mouse = reinterpret_cast<const MSLLHOOKSTRUCT *>(data);
   if (is_touch_promoted_mouse(mouse->dwExtraInfo)) {
-    if (g_state != nullptr) {
-      InterlockedIncrement64(&g_state->observed_touch_mouse_events);
-      InterlockedExchange(&g_state->last_touch_x, mouse->pt.x);
-      InterlockedExchange(&g_state->last_touch_y, mouse->pt.y);
-    }
     if (g_bridge_mode) {
       // 真实光标不动：把点击 / 拖动 / 滚轮直接交给触点下的窗口
       POINT bridge_point = mouse->pt;
       current_touch_route_point(bridge_point);
+      if (g_state != nullptr) {
+        InterlockedIncrement64(&g_state->observed_touch_mouse_events);
+        InterlockedExchange(&g_state->last_touch_x, bridge_point.x);
+        InterlockedExchange(&g_state->last_touch_y, bridge_point.y);
+      }
       bridge_promoted_touch_mouse(message, *mouse, bridge_point);
       return 1;
+    }
+    if (g_state != nullptr) {
+      InterlockedIncrement64(&g_state->observed_touch_mouse_events);
+      InterlockedExchange(&g_state->last_touch_x, mouse->pt.x);
+      InterlockedExchange(&g_state->last_touch_y, mouse->pt.y);
     }
     const auto now = GetTickCount64();
     const auto previous = static_cast<ULONGLONG>(

@@ -3,7 +3,6 @@ using Avalonia.Controls;
 using Avalonia.Controls.Notifications;
 using Avalonia.Input;
 using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -21,6 +20,8 @@ public partial class MainWindow : Window
     private WindowNotificationManager? _notifications;
     private bool _reallyClosing;
     private bool _refreshQueued;
+    private string _lastToastKey = string.Empty;
+    private DateTime _lastToastUtc = DateTime.MinValue;
 
     public Hub Hub => _hub;
 
@@ -33,7 +34,7 @@ public partial class MainWindow : Window
     {
         _hub = hub;
         InitializeComponent();
-        VersionText.Text = "v" + (typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "2.0.0") + (OperatingSystem.IsWindows() ? string.Empty : " · Linux");
+        VersionText.Text = "v" + (typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "2.1.0") + (OperatingSystem.IsWindows() ? string.Empty : " · Linux");
 
         if (CustomChrome)
         {
@@ -48,10 +49,8 @@ public partial class MainWindow : Window
 
         if (!OperatingSystem.IsWindows())
         {
-            // Windows-only pages: Sunshine instances, Parsec virtual displays, display profiles, tools
-            NavOverview.IsVisible = NavClients.IsVisible = NavVirtual.IsVisible = NavTools.IsVisible = false;
-            VddRow.IsVisible = WatchdogRow.IsVisible = ProfilePill.IsVisible = false;
-            SubtitleText.Text = "键鼠共享";
+            DisplayRow.IsVisible = ProfilePill.IsVisible = false;
+            SubtitleText.Text = "跨机互联";
         }
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1500) };
@@ -65,12 +64,8 @@ public partial class MainWindow : Window
         };
         Opened += (_, _) =>
         {
-            _notifications ??= new WindowNotificationManager(this) { Position = NotificationPosition.BottomRight, MaxItems = 3 };
-            if (PageHost.Content == null)
-            {
-                if (OperatingSystem.IsWindows()) ShowPage("overview");
-                else NavDeskflow.IsChecked = true;
-            }
+            _notifications ??= new WindowNotificationManager(this) { Position = NotificationPosition.BottomRight, MaxItems = 2 };
+            if (PageHost.Content == null) ShowPage("overview");
             _timer.Start();
         };
     }
@@ -93,13 +88,12 @@ public partial class MainWindow : Window
         {
             if (OperatingSystem.IsWindows())
             {
-                var vddOk = _hub.Vdd.IsOpen && _hub.Vdd.IsPinging && _hub.Vdd.ConsecutivePingFailures < 3;
-                VddDot.Fill = Ui.Res(vddOk ? "SuccessBrush" : (_hub.Vdd.IsOpen ? "WarnBrush" : "MutedBrush"));
-                VddText.Text = vddOk ? $"Parsec VDD 保活中 (0.{_hub.Vdd.Version})" : (_hub.Vdd.IsOpen ? "Parsec VDD 保活异常" : "Parsec VDD 未连接");
-                var wdOn = _hub.Settings.WatchdogEnabled;
-                WatchdogDot.Fill = Ui.Res(wdOn ? "SuccessBrush" : "MutedBrush");
-                WatchdogText.Text = wdOn ? "守护运行中" : "守护已关闭";
+                var vd = _hub.VirtualDisplays.CurrentSummary();
+                DisplayDot.Fill = Ui.Res(vd.IsUsable ? "SuccessBrush" : "AccentBrush");
+                DisplayText.Text = _hub.VirtualDisplays.ActiveBackendName;
+                ToolTip.SetTip(DisplayText, vd.Summary);
                 ProfileName.Text = _hub.ActiveProfile?.Name ?? "—";
+
                 if (_hub.Engine.IsBusy)
                 {
                     ProgressStrip.IsVisible = true;
@@ -111,14 +105,13 @@ public partial class MainWindow : Window
                 }
             }
 
-            var df = _hub.Deskflow.Status;
-            var dfWanted = _hub.Deskflow.Settings.Role;
-            DeskflowDot.Fill = Ui.Res(!df.Installed ? "MutedBrush"
-                : df.RunningRole != dfWanted ? "WarnBrush"
-                : df.RunningRole == DeskflowRole.Off ? "MutedBrush"
-                : df.Peers.Count > 0 ? "SuccessBrush" : "AccentBrush");
-            DeskflowText.Text = df.Installed ? "Deskflow " + df.Summary : "Deskflow 未安装";
-            ToolTip.SetTip(DeskflowText, DeskflowText.Text);
+            var role = _hub.Input.EffectiveRunningRole;
+            var peers = _hub.Input.EffectivePeers;
+            InputDot.Fill = Ui.Res(role == DeskflowRole.Off ? "MutedBrush" : peers.Count > 0 ? "SuccessBrush" : "AccentBrush");
+            InputText.Text = _hub.Input.Summary;
+            ToolTip.SetTip(InputText, _hub.Input.Summary);
+
+            TrustText.Text = "指纹 " + _hub.Trust.KeyFingerprint;
 
             if (PageHost.Content is IRefreshable page) page.Refresh();
         }
@@ -132,13 +125,10 @@ public partial class MainWindow : Window
     {
         if (sender is not RadioButton { IsChecked: true } rb) return;
         var key = rb == NavOverview ? "overview"
-            : rb == NavDisplays ? "displays"
-            : rb == NavClients ? "clients"
-            : rb == NavVirtual ? "virtual"
-            : rb == NavDeskflow ? "deskflow"
-            : rb == NavTools ? "tools"
-            : rb == NavLogs ? "logs"
-            : "settings";
+            : rb == NavScreens ? "screens"
+            : rb == NavInput ? "input"
+            : rb == NavDevices ? "devices"
+            : "system";
         ShowPage(key);
     }
 
@@ -149,45 +139,68 @@ public partial class MainWindow : Window
             page = key switch
             {
                 "overview" => new OverviewView(this),
-                "displays" => new DisplaysView(this),
-                "clients" => new ClientsView(this),
-                "virtual" => new VirtualDisplaysView(this),
-                "deskflow" => new DeskflowView(this),
-                "tools" => new ToolsView(this),
-                "logs" => new LogsView(this),
-                _ => new SettingsView(this)
+                "screens" => new ScreensView(this),
+                "input" => new InputView(this),
+                "devices" => new DevicesView(this),
+                _ => new SystemView(this)
             };
             _pages[key] = page;
         }
         PageTitle.Text = key switch
         {
             "overview" => "概览",
-            "displays" => "显示布局",
-            "clients" => "客户端 / Sunshine 实例",
-            "virtual" => "虚拟屏 (Parsec VDD)",
-            "deskflow" => "键鼠共享 (Deskflow)",
-            "tools" => "工具",
-            "logs" => "日志",
-            _ => "设置"
+            "screens" => "屏幕与投屏",
+            "input" => "键鼠与文件",
+            "devices" => "设备与牵手",
+            _ => "系统"
         };
         PageHost.Content = page;
         (page as IRefreshable)?.Refresh();
     }
 
+    /// <summary>支持兼容旧路由键名，自动跳转到对应页面及子分页。</summary>
+    /// <param name="key">目标路由（overview / screens / displays / virtual / profiles / input / deskflow / devices / clients / system / tools / logs / settings）。</param>
     public void NavigateTo(string key)
     {
-        var rb = key switch
+        switch (key)
         {
-            "overview" => NavOverview,
-            "displays" => NavDisplays,
-            "clients" => NavClients,
-            "virtual" => NavVirtual,
-            "deskflow" => NavDeskflow,
-            "tools" => NavTools,
-            "logs" => NavLogs,
-            _ => NavSettings
-        };
-        rb.IsChecked = true;
+            case "overview":
+                NavOverview.IsChecked = true;
+                break;
+            case "screens":
+            case "displays":
+                NavScreens.IsChecked = true;
+                if (_pages.GetValueOrDefault("screens") is ScreensView svLayout) svLayout.SelectTab("layout");
+                break;
+            case "virtual":
+                NavScreens.IsChecked = true;
+                if (_pages.GetValueOrDefault("screens") is ScreensView svVirtual) svVirtual.SelectTab("virtual");
+                break;
+            case "profiles":
+                NavScreens.IsChecked = true;
+                if (_pages.GetValueOrDefault("screens") is ScreensView svProfiles) svProfiles.SelectTab("profiles");
+                break;
+            case "input":
+            case "deskflow":
+                NavInput.IsChecked = true;
+                break;
+            case "devices":
+            case "clients":
+                NavDevices.IsChecked = true;
+                break;
+            case "tools":
+                NavSystem.IsChecked = true;
+                if (_pages.GetValueOrDefault("system") is SystemView sysTools) sysTools.SelectTab("tools");
+                break;
+            case "logs":
+                NavSystem.IsChecked = true;
+                if (_pages.GetValueOrDefault("system") is SystemView sysLogs) sysLogs.SelectTab("logs");
+                break;
+            default:
+                NavSystem.IsChecked = true;
+                if (_pages.GetValueOrDefault("system") is SystemView sysSettings) sysSettings.SelectTab("settings");
+                break;
+        }
     }
 
     public void ShowFromTray()
@@ -207,22 +220,22 @@ public partial class MainWindow : Window
         if (OperatingSystem.IsWindows())
         {
             result = await Dialogs.YesNoCancel(this,
-                "退出 Moonlight Hub 后，Parsec 虚拟副屏会在几秒内消失（驱动需要上位机保活）。Deskflow 键鼠共享会继续按当前角色运行。\n\n是否同时停止由它管理的 Sunshine 实例？\n\n是 = 退出并停止实例\n否 = 仅退出（Sunshine 继续运行）\n取消 = 不退出",
+                "退出 Moonlight Hub 后，需要保活的虚拟副屏将会移除；原生键鼠共享也会停止。\n\n是否同时停止由它管理的 Sunshine 串流实例？\n\n是 = 退出并停止实例\n否 = 仅退出（Sunshine 继续运行）\n取消 = 不退出",
                 "退出 Moonlight Hub", yes: "退出并停止实例", no: "仅退出");
         }
         else
         {
-            result = await Dialogs.Confirm(this, "退出 Moonlight Hub？Deskflow 键鼠共享会继续按当前角色运行，但不再有守护和角色联动。", "退出 Moonlight Hub", yes: "退出")
-                ? DialogResult.No : DialogResult.Cancel;
+            result = await Dialogs.Confirm(this, "退出 Moonlight Hub？", "退出 Moonlight Hub") ? DialogResult.No : DialogResult.Cancel;
         }
         if (result == DialogResult.Cancel) return;
         _reallyClosing = true;
-        App.Instance.ExitApplication(result == DialogResult.Yes);
+        _timer.Stop();
+        App.Instance.ExitApplication(stopInstances: result == DialogResult.Yes, removeDisplays: result == DialogResult.Yes);
     }
 
     protected override void OnClosing(WindowClosingEventArgs e)
     {
-        if (!_reallyClosing && _hub.Settings.CloseToTray && e.CloseReason != WindowCloseReason.ApplicationShutdown && e.CloseReason != WindowCloseReason.OSShutdown)
+        if (!_reallyClosing && _hub.Settings.CloseToTray)
         {
             e.Cancel = true;
             Hide();
@@ -233,8 +246,9 @@ public partial class MainWindow : Window
 
     private void TitleBar_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
-        if (!CustomChrome || e.Source is Button || (e.Source as Visual)?.FindAncestorOfType<Button>() != null) return;
-        if (e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) BeginMoveDrag(e);
+        if (!CustomChrome || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        if (e.Source is Visual v && v.FindAncestorOfType<Button>() != null) return;
+        BeginMoveDrag(e);
     }
 
     private void TitleBar_DoubleTapped(object? sender, TappedEventArgs e)
@@ -250,19 +264,28 @@ public partial class MainWindow : Window
         else RequestExit();
     }
 
-    /// <summary>Non-blocking notification in the window (logged too when the window is hidden in the tray).</summary>
+    /// <summary>非阻塞提示，6 秒内自动合并完全相同的重复弹窗，避免错误提示堆叠刷屏。</summary>
     public void Toast(string title, string message, bool error = false)
     {
+        var key = $"{title}|{message}|{error}";
+        var now = DateTime.UtcNow;
+        if (key == _lastToastKey && (now - _lastToastUtc) < TimeSpan.FromSeconds(6)) return;
+        _lastToastKey = key;
+        _lastToastUtc = now;
+
         Dispatcher.UIThread.Post(() =>
         {
             if (IsVisible && _notifications != null)
             {
-                _notifications.Show(new Notification(title, message, error ? NotificationType.Warning : NotificationType.Information, TimeSpan.FromSeconds(error ? 8 : 4)));
+                _notifications.Show(new Notification(title, message, error ? NotificationType.Warning : NotificationType.Success, TimeSpan.FromSeconds(4)));
+            }
+            else if (error)
+            {
+                Log.Warn($"{title}: {message}");
             }
             else
             {
-                if (error) Log.Warn($"{title}: {message}");
-                else Log.Info($"{title}: {message}");
+                Log.Info($"{title}: {message}");
             }
         });
     }

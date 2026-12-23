@@ -53,6 +53,9 @@ internal static class Program
         DeskflowRuntimeTests.AddTo(tests);
         DeskflowCoreGuardTests.AddTo(tests);
         FileClipboardBridgeTests.AddTo(tests);
+        TrustAndHandshakeTests.AddTo(tests);
+        NativeKvmTests.AddTo(tests);
+        VirtualDisplayManagerTests.AddTo(tests);
 
         var failed = 0;
         foreach (var (name, run) in tests)

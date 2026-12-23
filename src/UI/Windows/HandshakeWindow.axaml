@@ -1,0 +1,55 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="MoonlightHub.UI.HandshakeWindow"
+        Title="统一牵手（一套密钥）" Width="500" SizeToContent="Height" CanResize="False"
+        WindowStartupLocation="CenterOwner" Icon="/Assets/app.ico">
+    <StackPanel Margin="24">
+        <TextBlock x:Name="TitleText" Text="电脑统一牵手" Classes="h1" FontSize="20" />
+        <TextBlock x:Name="DescText" Classes="muted" Margin="0,6,0,16"
+                   Text="通过一次性 6 位牵手码交换统一主密钥，一次牵手即可打通原生键鼠共享、剪贴板、文件快传与桌面布局联动。" />
+
+        <!-- 主机模式：生成 6 位牵手码 -->
+        <StackPanel x:Name="HostPanel" IsVisible="False">
+            <Border Classes="subcard" Padding="20" HorizontalAlignment="Stretch">
+                <StackPanel HorizontalAlignment="Center">
+                    <TextBlock Text="在另一台电脑输入以下 6 位牵手码" Classes="muted" HorizontalAlignment="Center" />
+                    <TextBlock x:Name="CodeText" Text="— — — — — —" FontSize="36" FontWeight="Bold" FontFamily="{StaticResource MonoFont}"
+                               Foreground="{StaticResource AccentBrush}" HorizontalAlignment="Center" Margin="0,10,0,6" />
+                    <TextBlock x:Name="CountdownText" Text="有效期 05:00" Classes="muted" HorizontalAlignment="Center" />
+                </StackPanel>
+            </Border>
+            <Grid ColumnDefinitions="*,Auto" Margin="0,6,0,10">
+                <TextBox x:Name="InviteBox" Classes="mono" IsReadOnly="True" />
+                <Button Grid.Column="1" Content="复制口令" Classes="ghost" Click="CopyInvite_Click" Margin="8,0,0,0" />
+            </Grid>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button Content="重新生成" Classes="ghost" Click="Regenerate_Click" />
+                <Button Content="关闭" Classes="primary" Click="Close_Click" />
+            </StackPanel>
+        </StackPanel>
+
+        <!-- 加入模式：输入对端 IP + 6 位牵手码或一键口令 -->
+        <StackPanel x:Name="JoinPanel" IsVisible="False">
+            <TextBlock Text="快捷口令（可选，粘贴后自动填充）" Classes="muted" Margin="0,0,0,4" />
+            <TextBox x:Name="PasteInviteBox" Classes="mono" Watermark="例如 mhub://10.10.3.136:482917" TextChanged="PasteInvite_Changed" Margin="0,0,0,12" />
+
+            <Grid ColumnDefinitions="*,14,160" Margin="0,0,0,12">
+                <StackPanel>
+                    <TextBlock Text="对端电脑 IP" Classes="muted" Margin="0,0,0,4" />
+                    <TextBox x:Name="HostBox" Classes="mono" Watermark="例如 10.10.3.136" />
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                    <TextBlock Text="6 位牵手码" Classes="muted" Margin="0,0,0,4" />
+                    <TextBox x:Name="JoinCodeBox" Classes="mono" MaxLength="7" Watermark="482917" />
+                </StackPanel>
+            </Grid>
+
+            <TextBlock x:Name="StatusText" Classes="muted" Margin="0,0,0,14" Text="输入后点击「开始牵手」，系统将以端到端加密方式同步统一密钥。" />
+
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                <Button Content="取消" Classes="ghost" Click="Close_Click" />
+                <Button x:Name="JoinBtn" Content="开始牵手" Classes="primary" Click="Join_Click" />
+            </StackPanel>
+        </StackPanel>
+    </StackPanel>
+</Window>

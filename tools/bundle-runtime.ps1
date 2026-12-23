@@ -9,7 +9,7 @@ param(
     # MSYS2 ucrt64 的 bin 目录，用于 strip 掉 sunshine.exe 的调试段（225 MB -> 45 MB）；找不到就原样复制
     [string]$Ucrt64Bin = 'D:\tmp\sunshine-msys2\msys64\ucrt64\bin',
     # DeskflowSource：由本仓库 deskflow-patches/build.ps1 构建的随附组件。
-    [string]$DeskflowSource = (Join-Path (Split-Path -Parent $PSScriptRoot) 'artifacts\deskflow-runtime')
+    [string]$DeskflowSource = ''
 )
 
 # 把 Moonlight Hub 依赖的运行时嵌入到发布目录：
@@ -17,6 +17,9 @@ param(
 #   <Target>\drivers\    parsec-vdd-setup.exe，Hub 检测不到驱动时用它静默安装
 $ErrorActionPreference = 'Stop'
 
+if ([string]::IsNullOrWhiteSpace($DeskflowSource)) {
+    $DeskflowSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'artifacts\deskflow-runtime'
+}
 & (Join-Path $PSScriptRoot 'bundle-deskflow.ps1') -Target $Target -DeskflowSource $DeskflowSource
 
 $sunshineDir = Join-Path $Target 'sunshine'
@@ -66,10 +69,19 @@ Configuration lives in %LOCALAPPDATA%\MoonlightHub\sunshine\ (instance 1: config
     Write-Warning "找不到 $exe，未嵌入 Sunshine（Hub 将使用设置里指定的 sunshine.exe）"
 }
 
+# 1. 内置开源签名 IddCx 虚拟屏驱动（MttVDD，SignPath 签名，无需 Parsec 即可创建独立虚拟副屏）
+$openVddSrc = Join-Path (Split-Path -Parent $PSScriptRoot) 'src\drivers\vdd'
+$openVddDst = Join-Path $driversDir 'vdd'
+if (Test-Path (Join-Path $openVddSrc 'MttVDD.inf')) {
+    New-Item -ItemType Directory -Force $openVddDst | Out-Null
+    Copy-Item (Join-Path $openVddSrc '*') $openVddDst -Force
+    $sig = Get-AuthenticodeSignature (Join-Path $openVddDst 'MttVDD.dll')
+    Write-Output ("已嵌入内置开源虚拟屏驱动 drivers\vdd\MttVDD (签名 {0}: {1})" -f $sig.Status, ($sig.SignerCertificate.Subject -split ',')[0])
+}
+
+# 2. 旧版 Parsec 驱动安装包仅作为可选兼容保留，不再强制依赖
 if (Test-Path $DriverSetup) {
     Copy-Item $DriverSetup (Join-Path $driversDir 'parsec-vdd-setup.exe') -Force
     $sig = Get-AuthenticodeSignature (Join-Path $driversDir 'parsec-vdd-setup.exe')
-    Write-Output ("已嵌入驱动安装包 parsec-vdd-setup.exe (签名 {0}: {1})" -f $sig.Status, ($sig.SignerCertificate.Subject -split ',')[0])
-} else {
-    Write-Warning "找不到 $DriverSetup，未嵌入驱动安装包"
+    Write-Output ("已嵌入可选兼容驱动 parsec-vdd-setup.exe (签名 {0}: {1})" -f $sig.Status, ($sig.SignerCertificate.Subject -split ',')[0])
 }

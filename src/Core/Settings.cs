@@ -162,6 +162,18 @@ public sealed class HubSettings
     public bool PointerSpeedEnabled { get; set; } = true;
     /// <summary>Pointer speed (1..20) the user picked per screen ("monitor:&lt;device id&gt;" / "peer:&lt;screen&gt;"); missing = automatic.</summary>
     public Dictionary<string, int> PointerSpeeds { get; set; } = new();
+    /// <summary>虚拟屏驱动策略：自动择优开源 IddCx → 兼容 Parsec → 物理直出。</summary>
+    public VirtualDisplayBackendKind VirtualDisplayBackend { get; set; } = VirtualDisplayBackendKind.Auto;
+    /// <summary>无可用虚拟屏驱动时，启动自动保持物理主屏投屏运行，不因缺少虚拟屏而阻塞整个 Hub。</summary>
+    public bool AutoFallbackToPhysical { get; set; } = true;
+    /// <summary>键鼠与剪贴板引擎模式：默认使用内置原生加密引擎，可选切换回兼容 Deskflow 核心。</summary>
+    public InputEngineMode InputEngine { get; set; } = InputEngineMode.Native;
+    /// <summary>原生引擎下是否自动同步文本、无损原图与文件剪贴板。</summary>
+    public bool NativeClipboardSync { get; set; } = true;
+    /// <summary>平板独立硬件光标通道：把鼠标单独经 1ms UDP 直传平板原生层渲染，消除视频编码/解码鼠标延迟。</summary>
+    public bool TabletHardwareCursor { get; set; } = true;
+    /// <summary>原生引擎监听端口（与对端使用统一主密钥双向认证与 AES-256-GCM 加密）。</summary>
+    public int NativeKvmPort { get; set; } = 24992;
 
     [JsonIgnore] public string SunshineDir => Path.GetDirectoryName(SunshineExe) ?? @"D:\YingYong\Sunshine";
     [JsonIgnore] public bool SunshineIsEmbedded => string.Equals(SunshineExe, Paths.EmbeddedSunshineExe, StringComparison.OrdinalIgnoreCase);

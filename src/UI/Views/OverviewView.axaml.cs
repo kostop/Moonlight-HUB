@@ -4,11 +4,14 @@ using MoonlightHub.Core;
 
 namespace MoonlightHub.UI.Views;
 
+/// <summary>控制台总览：聚合画面后端、串流状态、原生/兼容键鼠互联与统一密钥信任概况。</summary>
 public partial class OverviewView : UserControl, IRefreshable
 {
     private readonly MainWindow _window;
-    private List<DisplayInfo> _displays = new();
+    private List<DisplayInfo> _displays = [];
     private DateTime _lastEnumerate = DateTime.MinValue;
+
+    public OverviewView() : this(App.Instance.MainWin) { }
 
     public OverviewView(MainWindow window)
     {
@@ -26,90 +29,91 @@ public partial class OverviewView : UserControl, IRefreshable
         OverviewRoot.Height = Math.Max(Bounds.Height, compact ? 860 : 760);
     }
 
-    private DateTime _driverStateUtc = DateTime.MinValue;
-    private string _driverStateText = string.Empty;
-
-    /// <summary>Distinguishes "driver not installed" from "device failed, being restarted" (queried at most every 3 s).</summary>
-    private string DriverStatusText()
-    {
-        if ((DateTime.UtcNow - _driverStateUtc) > TimeSpan.FromSeconds(3))
-        {
-            _driverStateUtc = DateTime.UtcNow;
-            try
-            {
-                if (!string.IsNullOrEmpty(Hub.Watchdog.AdapterStatus)) return _driverStateText = Hub.Watchdog.AdapterStatus;
-                var s = ParsecVdd.QueryDeviceState();
-                _driverStateText = s.Health switch
-                {
-                    ParsecVdd.DeviceHealth.Missing => ParsecVdd.HasBundledSetup ? "驱动未安装 · 虚拟屏页可一键安装" : "驱动未安装",
-                    ParsecVdd.DeviceHealth.Ok => "驱动未打开",
-                    ParsecVdd.DeviceHealth.Disabled => "设备已禁用 · 如需启用请在虚拟屏页重启适配器",
-                    ParsecVdd.DeviceHealth.Unknown => s.Text,
-                    _ => ProcessUtil.IsElevated() ? s.Text + " · 正在自动恢复" : s.Text + " · 需要管理员权限恢复"
-                };
-            }
-            catch { _driverStateText = "驱动状态未知"; }
-        }
-        return _driverStateText;
-    }
-
     public void Refresh()
     {
         if ((DateTime.UtcNow - _lastEnumerate) > TimeSpan.FromSeconds(3))
         {
             _lastEnumerate = DateTime.UtcNow;
-            try { _displays = DisplayManager.Enumerate(); } catch { }
+            try { _displays = OperatingSystem.IsWindows() ? DisplayManager.Enumerate() : LinuxDisplays.Enumerate(); }
+            catch { _displays = []; }
         }
+
         if (Hub.Deskflow.SharedDisplays is { } shared)
         {
             LayoutCanvas.SetSharedDisplays(shared);
-            var standby = shared.Monitors.Count(m => m.Virtual && !m.Active);
-            LayoutSummary.Text = $"{shared.Monitors.Count} 块屏幕 · {shared.Monitors.Select(m => m.Owner).Distinct(StringComparer.OrdinalIgnoreCase).Count()} 台电脑" +
-                (standby > 0 ? $" · {standby} 块虚拟屏待机" : string.Empty);
+            var activeCount = shared.Monitors.Count(m => m.Active);
+            var standbyCount = shared.Monitors.Count(m => !m.Active);
+            LayoutSummary.Text = standbyCount > 0
+                ? $"共享桌面：活动 {activeCount} 块 · 待机 {standbyCount} 块"
+                : $"共享桌面：活动 {activeCount} 块";
         }
         else
         {
             LayoutCanvas.SetDisplays(_displays);
-            var localRects = _displays.Where(d => d.Active && d.Width > 0).Select(d => LocalRect.From(d)).ToList();
-            var peers = Hub.Deskflow.Layout is { } layout ? DeskflowPeer.MapPeers(layout, localRects) : new List<PeerScreen>();
-            LayoutCanvas.SetPeers(peers);
-            LayoutSummary.Text = $"{localRects.Count} 块本机屏幕" + (peers.Count > 0 ? $" · {peers.Count} 台已连接电脑" : string.Empty);
+            var activeCount = _displays.Count(d => d.Active);
+            LayoutSummary.Text = $"本机桌面：活动 {activeCount} 块";
         }
 
-        var parsecActive = _displays.Count(d => d.IsParsec && d.Active);
-        var parsecPresent = _displays.Count(d => d.IsParsec);
-        var expected = Hub.State.ExpectedVirtualDisplays;
-        var idleOff = Hub.ActiveProfile is { IdleOff: true, Mode: ProfileMode.Extend or ProfileMode.VirtualOnly };
-        TileVdd.Text = expected > 0
-            ? (idleOff && parsecActive < parsecPresent ? $"{parsecPresent} 待机" : $"{parsecActive} / {expected}")
-            : parsecActive.ToString();
-        TileVdd.Foreground = Ui.Res(expected > 0 && (idleOff ? parsecPresent : parsecActive) < expected ? "DangerBrush" : "TextBrush");
-        TileVddSub.Text = parsecPresent > 0 ? $"已启用 {parsecActive} · 待机 {Math.Max(0, parsecPresent - parsecActive)}" : "当前没有虚拟副屏";
-        ToolTip.SetTip(TileVddSub, Hub.Vdd.IsOpen
-            ? (Hub.Vdd.IsPinging ? $"驱动 0.{Hub.Vdd.Version} · keep-alive {Hub.Vdd.PingIntervalMs}ms" : "驱动已打开，保活未运行")
-            : DriverStatusText());
+        // 1. 画面与虚拟屏
+        if (OperatingSystem.IsWindows())
+        {
+            var vd = Hub.VirtualDisplays.CurrentSummary();
+            var virtualCount = _displays.Count(d => d.IsVirtual && d.Active);
+            TileDisplay.Text = Hub.VirtualDisplays.HasUsableVirtualDriver
+                ? (virtualCount > 0 ? $"{virtualCount} 块虚拟屏" : Hub.ActiveProfile?.Name ?? "就绪")
+                : "物理屏直出";
+            TileDisplay.Foreground = Ui.Res("TextBrush");
+            TileDisplaySub.Text = vd.DisplayName;
+            ToolTip.SetTip(TileDisplaySub, vd.Summary);
+        }
+        else
+        {
+            TileDisplay.Text = "原生物理屏";
+            TileDisplaySub.Text = "Linux 桌面";
+        }
 
-        var runtimes = Hub.Instances.All.ToList();
-        var alive = runtimes.Count(r => r.State is InstanceState.Running or InstanceState.Streaming);
-        var streaming = runtimes.Count(r => r.State == InstanceState.Streaming);
-        TileInstances.Text = $"{alive} 运行";
-        TileInstancesSub.Text = streaming > 0 ? $"{streaming} 个正在串流" : string.Join("  ", runtimes.Where(r => r.Spec.Enabled).Select(r => $"#{r.Spec.Id} {r.StateText}"));
+        // 2. 串流服务
+        if (OperatingSystem.IsWindows())
+        {
+            var runtimes = Hub.Instances.All.ToList();
+            var alive = runtimes.Count(r => r.State is InstanceState.Running or InstanceState.Streaming);
+            var streaming = runtimes.Count(r => r.State == InstanceState.Streaming);
+            TileInstances.Text = streaming > 0 ? $"{streaming} 串流中" : $"{alive} 通道在线";
+            var addr = Hub.GetHostAddresses().FirstOrDefault();
+            TileInstancesSub.Text = addr.Address != null ? $"主机 {addr.Address}" : "等待网络连接";
+        }
+        else
+        {
+            TileInstances.Text = "对端节点";
+            TileInstancesSub.Text = "支持跨机键鼠与布局联动";
+        }
 
-        TileClients.Text = streaming.ToString();
-        var addr = Hub.GetHostAddresses().FirstOrDefault();
-        TileClientsSub.Text = addr.Address != null ? $"主机地址 {addr.Address}" : "未检测到可用网络";
-        ToolTip.SetTip(TileClientsSub, addr.Address != null ? $"{addr.Address} ({addr.Interface})" : "未检测到可用网络");
+        // 3. 键鼠互联
+        var role = Hub.Input.EffectiveRunningRole;
+        var peers = Hub.Input.EffectivePeers;
+        TileInput.Text = role switch
+        {
+            DeskflowRole.Server => peers.Count > 0 ? "主控 · 已连" : "主控 · 待连",
+            DeskflowRole.Client => peers.Count > 0 ? "受控 · 已连" : "受控 · 连接中",
+            _ => "已暂停"
+        };
+        TileInput.Foreground = Ui.Res(peers.Count > 0 ? "SuccessBrush" : role == DeskflowRole.Off ? "MutedBrush" : "AccentBrush");
+        TileInputSub.Text = Hub.Input.Summary;
 
-        var watchdog = Hub.Watchdog.LastSummary;
-        TileWatchdog.Text = !Hub.Settings.WatchdogEnabled ? "已关闭" : watchdog.StartsWith("正常") ? "正常" : string.IsNullOrWhiteSpace(watchdog) ? "检查中" : watchdog;
-        ToolTip.SetTip(TileWatchdog, watchdog);
-        TileWatchdogSub.Text = Hub.Watchdog.LastTickUtc == default ? string.Empty : $"上次检查 {Hub.Watchdog.LastTickUtc.ToLocalTime():HH:mm:ss}";
+        // 4. 统一信任
+        TileTrust.Text = Hub.Trust.KeyFingerprint;
+        var pcCount = Hub.Trust.Peers.Count;
+        var clientCount = OperatingSystem.IsWindows()
+            ? HandshakeService.ReadUnifiedStreamingClients(Hub.Instances.All.Select(r => (r.Spec.Id, r.StatePath))).Count
+            : 0;
+        TileTrustSub.Text = $"已牵手电脑 {pcCount} 台" + (OperatingSystem.IsWindows() ? $" · 投屏设备 {clientCount} 台" : string.Empty);
 
-        var recent = Log.Recent.Where(e => e.Level >= LogLevel.Info).TakeLast(4).Reverse().ToList();
+        var recent = Log.Recent.Where(e => e.Level >= LogLevel.Info).TakeLast(5).Reverse().ToList();
         Activity.ItemsSource = recent;
         ActivityEmpty.IsVisible = recent.Count == 0;
     }
 
-    private void GoDisplays_Click(object? sender, RoutedEventArgs e) => _window.NavigateTo("displays");
+    private void GoScreens_Click(object? sender, RoutedEventArgs e) => _window.NavigateTo("screens");
+    private void GoDevices_Click(object? sender, RoutedEventArgs e) => _window.NavigateTo("devices");
     private void GoLogs_Click(object? sender, RoutedEventArgs e) => _window.NavigateTo("logs");
 }

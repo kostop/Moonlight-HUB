@@ -18,6 +18,7 @@ public static class Program
     {
         Args = args;
 
+        if (args.Length > 0 && args[0] == "--kvm-injector") return OperatingSystem.IsWindows() ? WindowsSystemInputBridge.RunHelper(args.Skip(1).ToArray()) : 1;
         if (args.Length > 0 && args[0] == "--elevated") return ElevatedOps.Run(args.Skip(1).ToArray());
         if (args.Length > 0 && args[0] == "--cli") return Cli.Run(args.Skip(1).ToArray());
         if (args.Length > 1 && args[0] == "--send-ctrlc" && int.TryParse(args[1], out var targetPid))

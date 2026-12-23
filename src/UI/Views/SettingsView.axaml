@@ -3,8 +3,8 @@
              x:Class="MoonlightHub.UI.Views.SettingsView">
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel>
-            <!-- Windows only: hidden on Linux (see constructor) -->
-            <Border x:Name="ProfilesCard" Classes="card">
+            <!-- 投屏方案已归入「屏幕与投屏 → 投屏方案」，此处仅保留隐藏节点兼容旧代码 -->
+            <Border x:Name="ProfilesCard" Classes="card" IsVisible="False">
                 <StackPanel>
                     <TextBlock Text="方案管理" Classes="h2" />
                     <TextBlock Classes="muted" Margin="0,4,0,10" TextWrapping="Wrap" Text="每个方案定义虚拟屏数量、分辨率/刷新率、摆放位置以及由哪个 Sunshine 实例串流。" />
@@ -26,12 +26,11 @@
                 </StackPanel>
             </Border>
 
-            <!-- Windows only -->
-            <Border x:Name="PathsCard" Classes="card">
-                <StackPanel>
-                    <TextBlock Text="路径" Classes="h2" Margin="0,0,0,10" />
+            <!-- 高级路径收拢进折叠区，保持常规设置干净直观 -->
+            <Expander x:Name="PathsCard" Header="高级路径（随附串流运行时 / 外部路径覆盖）" IsExpanded="False">
+                <StackPanel Margin="4,8,4,4">
                     <CheckBox x:Name="UseEmbedded" Margin="0,0,0,6">
-                        <TextBlock Text="使用随本程序提供的 Sunshine（推荐；配置与配对信息保存在 Hub 数据目录，不依赖单独安装的 Sunshine）" TextWrapping="Wrap" />
+                        <TextBlock Text="使用随本程序提供的 Sunshine（推荐；配置与配对信息保存在 Hub 数据目录）" TextWrapping="Wrap" />
                     </CheckBox>
                     <TextBlock x:Name="EmbeddedText" Classes="muted" Margin="0,0,0,8" Text="—" TextWrapping="Wrap" />
                     <Grid ColumnDefinitions="170,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto">
@@ -47,7 +46,7 @@
                         <TextBox x:Name="ParsecExe" Grid.Row="4" Grid.Column="1" Margin="0,3" />
                     </Grid>
                 </StackPanel>
-            </Border>
+            </Expander>
 
             <!-- "运行行为": the card itself is shown everywhere; WinRunTop / WinRunBottom are Windows only (hidden on Linux) -->
             <Border x:Name="RunCard" Classes="card">

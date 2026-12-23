@@ -1,0 +1,59 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="MoonlightHub.UI.Views.DevicesView">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel>
+            <!-- 1. 统一信任身份（一套密钥） -->
+            <Border Classes="card">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,10">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <Button Content="生成 6 位牵手码" Classes="primary" Click="HostHandshake_Click" />
+                            <Button Content="牵手另一台电脑" Classes="ghost" Click="JoinHandshake_Click" />
+                            <Button Content="轮换密钥" Classes="ghost" Click="RotateKey_Click" ToolTip.Tip="重新生成本机 256 位主密钥" />
+                        </StackPanel>
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <TextBlock Text="本机统一信任身份" Classes="h2" VerticalAlignment="Center" />
+                                <Border Classes="pill" Background="{StaticResource AccentSoftBrush}">
+                                    <TextBlock x:Name="FingerprintText" Text="指纹 ----" Classes="mono" Foreground="{StaticResource AccentBrush}" FontWeight="SemiBold" />
+                                </Border>
+                            </StackPanel>
+                            <TextBlock x:Name="IdentitySub" Classes="muted" Margin="0,4,0,0"
+                                       Text="一套 256 位主密钥统一保护原生键鼠共享、剪贴板/文件直传、跨机联动与串流托管凭据。" />
+                        </StackPanel>
+                    </DockPanel>
+
+                    <WrapPanel x:Name="AddressChips" Margin="0,2,0,0" />
+                </StackPanel>
+            </Border>
+
+            <!-- 2. 已牵手电脑（Hub 节点） -->
+            <DockPanel Margin="0,2,0,10">
+                <TextBlock Text="已牵手的电脑" Classes="h2" VerticalAlignment="Center" />
+            </DockPanel>
+            <StackPanel x:Name="TrustedPeersPanel" Margin="0,0,0,14" />
+
+            <!-- 3. 投屏设备与串流通道（Windows 端显示） -->
+            <StackPanel x:Name="StreamingSection">
+                <DockPanel Margin="0,2,0,10">
+                    <Button DockPanel.Dock="Right" Content="同步信任到全部通道" Classes="ghost" Click="SyncStreamingTrust_Click"
+                            ToolTip.Tip="把已配对平板/手机的证书同步到所有副屏串流通道" />
+                    <StackPanel>
+                        <TextBlock Text="投屏设备与串流通道" Classes="h2" />
+                        <TextBlock Classes="muted" Margin="0,2,0,0" Text="平板 / 手机在 Moonlight 中输入上方局域网地址即可发起 4 位 PIN 配对。" />
+                    </StackPanel>
+                </DockPanel>
+
+                <Border Classes="card" Padding="14">
+                    <StackPanel>
+                        <TextBlock Text="已信任的投屏客户端" FontWeight="SemiBold" Margin="0,0,0,8" />
+                        <WrapPanel x:Name="UnifiedClientsPanel" />
+                    </StackPanel>
+                </Border>
+
+                <StackPanel x:Name="ChannelsPanel" />
+            </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

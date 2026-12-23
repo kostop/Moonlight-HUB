@@ -13,6 +13,8 @@ public partial class LogsView : UserControl, IRefreshable
     private int _lastCount = -1;
     private DateTime _lastFileRead = DateTime.MinValue;
 
+    public LogsView() : this(App.Instance.MainWin) { }
+
     public LogsView(MainWindow window)
     {
         _window = window;

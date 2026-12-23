@@ -12,6 +12,8 @@ public partial class ToolsView : UserControl, IRefreshable
     private readonly MainWindow _window;
     private DateTime _lastTasks = DateTime.MinValue;
 
+    public ToolsView() : this(App.Instance.MainWin) { }
+
     public ToolsView(MainWindow window)
     {
         _window = window;

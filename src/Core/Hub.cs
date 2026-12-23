@@ -11,18 +11,30 @@ public sealed class Hub : IDisposable
 
     public HubSettings Settings { get; }
     public HubState State { get; }
+    /// <summary>统一身份、主密钥与已信任对端仓库（联动、原生键鼠、剪贴板与内部串流凭据共用同一密钥源）。</summary>
+    public HubTrustStore Trust { get; }
+    /// <summary>6 位一次性数字码牵手服务与跨通道投屏客户端信任同步。</summary>
+    public HandshakeService Handshake { get; }
     public ParsecVdd Vdd { get; }
+    /// <summary>驱动无关的虚拟屏管理器（自动优先开源 IddCx，兼容 Parsec，无驱动时优雅降级物理屏直出）。</summary>
+    public VirtualDisplayManager VirtualDisplays { get; }
     public SunshineInstanceManager Instances { get; }
     public ProfileEngine Engine { get; }
     public Watchdog Watchdog { get; }
     public PairingMonitor Pairing { get; }
     public DeskflowManager Deskflow { get; }
+    /// <summary>统一键鼠与剪贴板中心（内置原生加密引擎优先，兼容旧版 Deskflow 核心）。</summary>
+    public InputHub Input { get; }
     /// <summary>Asks before a disconnected tablet's virtual display is switched off (Windows, Extend profiles).</summary>
     public StandbyPrompter Standby { get; }
     /// <summary>Switches the pointer speed per screen (Windows).</summary>
     public PointerSpeedManager PointerSpeed { get; }
     /// <summary>Windows UI hub: copied files reach the other computer as SMB paths (null headless / on Linux).</summary>
     public FileClipboardBridge? FileClipboard { get; }
+    /// <summary>平板独立硬件光标零延迟直传引擎（绕过视频编解码管线，毫秒级在平板绘制真实光标）。</summary>
+    public TabletCursorStreamer? TabletCursor { get; }
+    /// <summary>Windows 无线低延迟与 USB RNDIS 默认路由保护。</summary>
+    public NetworkLowLatencyGuard? NetworkGuard { get; }
 
     public event Action? Changed;
     /// <summary>A Moonlight client started pairing with an instance and Sunshine is waiting for the PIN.</summary>
@@ -36,24 +48,52 @@ public sealed class Hub : IDisposable
         Paths.EnsureDataDirs();
         Settings = HubSettings.Load();
         State = HubState.Load();
+        Trust = new HubTrustStore();
+        Handshake = new HandshakeService(Trust);
         Vdd = new ParsecVdd { PingIntervalMs = Settings.VddPingMs };
         Instances = new SunshineInstanceManager(Settings);
         Engine = new ProfileEngine(Settings, State, Vdd, Instances);
+        VirtualDisplays = new VirtualDisplayManager(Settings,
+        [
+            new IddVirtualDisplayBackend(),
+            new ParsecVddBackend(Vdd, () => Engine.Driver)
+        ]);
+        Engine.AttachVirtualDisplayManager(VirtualDisplays);
         Watchdog = new Watchdog(Settings, State, Vdd, Instances, Engine, subscribeSystemEvents: !headless && OperatingSystem.IsWindows());
         Pairing = new PairingMonitor(Settings, Instances);
         Pairing.PairingRequested += req => { try { PairingRequested?.Invoke(req); } catch { } Changed?.Invoke(); };
-        Pairing.PairingFinished += (_, _, _, _) => Changed?.Invoke();
+        Pairing.PairingFinished += (_, _, ok, _) =>
+        {
+            if (ok) SyncStreamingTrustSilently();
+            Changed?.Invoke();
+        };
         Pairing.ClientModeRequested += OnClientModeRequested;
-        Pairing.ClientConnectionChanged += (_, _) => Changed?.Invoke();
+        Pairing.ClientConnectionChanged += (_, connected) =>
+        {
+            if (OperatingSystem.IsWindows()) TabletCursor?.InvalidateTarget();
+            Changed?.Invoke();
+        };
         Deskflow = new DeskflowManager();
+        Input = new InputHub(Settings, Trust, Deskflow);
         PointerSpeed = new PointerSpeedManager(Settings, Deskflow);
+        Input.Native.RemoteScreenChanged += PointerSpeed.SetNativeRemoteScreen;
+        Input.Native.RemoteSpeedMultiplierProvider = PointerSpeed.GetPeerMultiplier;
         Standby = new StandbyPrompter(Settings, Instances, Engine, Pairing, () => ActiveProfile);
         Standby.Requested += _ => Changed?.Invoke();
         Standby.Resolved += (_, _) => Changed?.Invoke();
+        Trust.Changed += () => Changed?.Invoke();
+        Handshake.SessionChanged += () => Changed?.Invoke();
+        Input.Changed += () => Changed?.Invoke();
         Deskflow.Changed += () => Changed?.Invoke();
         if (!headless && OperatingSystem.IsWindows())
         {
             FileClipboard = new FileClipboardBridge(Deskflow);
+            TabletCursor = new TabletCursorStreamer(Settings, Instances, () =>
+                Input.ActiveEngineMode == InputEngineMode.Native
+                    ? Input.Native.IsControllingRemote
+                    : PointerSpeed.CurrentKey.StartsWith("peer:", StringComparison.OrdinalIgnoreCase));
+            Input.Native.RemoteScreenChanged += _ => TabletCursor?.WakeImmediate();
+            NetworkGuard = new NetworkLowLatencyGuard();
             // monitors and their scale may have changed: the per-screen pointer speeds are recomputed
             try { Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged; }
             catch (Exception ex) { Log.Warn("注册显示变化事件失败: " + ex.Message); }
@@ -74,7 +114,14 @@ public sealed class Hub : IDisposable
 
     public Profile? ActiveProfile => Settings.Profile(State.ActiveProfileId) ?? Settings.Profile(Settings.ActiveProfileId);
 
-    private void OnDisplaySettingsChanged(object? sender, EventArgs e) => PointerSpeed.Invalidate();
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        PointerSpeed.Invalidate();
+        VirtualDisplays.InvalidateCache();
+        ParsecVdd.InvalidateDeviceStateCache();
+        PeerLink.InvalidateMonitorCache();
+        if (OperatingSystem.IsWindows()) TabletCursor?.InvalidateTarget();
+    }
 
     /// <summary>恢复实例目标；仅主屏或目标缺失时丢弃历史虚拟屏模式，避免后续重写配置时带回旧分辨率。</summary>
     /// <param name="runtime">需要恢复目标和显示设备配置的实例。</param>
@@ -115,23 +162,28 @@ public sealed class Hub : IDisposable
     {
         if (!OperatingSystem.IsWindows())
         {
-            // Linux build: Deskflow keyboard/mouse sharing only (no Sunshine, Parsec or display profiles)
-            Log.Info($"Moonlight Hub 启动 (Linux, exe={Paths.ExePath}, 数据目录={Paths.DataDir})");
+            // Linux 端同样启用统一信任与原生/兼容键鼠互通
+            Log.Info($"Moonlight Hub 启动 (Linux, exe={Paths.ExePath}, 数据目录={Paths.DataDir}, 指纹={Trust.KeyFingerprint})");
             Paths.PruneLogs();
-            if (!Headless) Deskflow.Start();
+            if (!Headless) Input.Start();
             Changed?.Invoke();
             return;
         }
-        Log.Info($"Moonlight Hub 启动 (exe={Paths.ExePath}, 数据目录={Paths.DataDir}, Sunshine={Settings.SunshineExe}{(Settings.SunshineIsEmbedded ? " [随附]" : string.Empty)})");
+        Log.Info($"Moonlight Hub 启动 (exe={Paths.ExePath}, 信任指纹={Trust.KeyFingerprint}, 虚拟屏后端={VirtualDisplays.ActiveBackendName}, 键鼠引擎={Input.EngineMode})");
         var pruned = Paths.PruneLogs();
         if (pruned > 0) Log.Info($"已清理 {pruned} 个超过 14 天的日志文件");
-        if (State.ExpectedVirtualDisplays > 0 || (ActiveProfile?.VirtualCount ?? 0) > 0)
+        if (Settings.VirtualDisplayBackend != VirtualDisplayBackendKind.PhysicalOnly &&
+            !Engine.UsesOpenIdd &&
+            (State.ExpectedVirtualDisplays > 0 || (ActiveProfile?.VirtualCount ?? 0) > 0))
         {
             var driver = Engine.Driver.EnsureReady();
-            if (driver.Ok) Log.Info("启动时驱动检查: " + driver.Message);
-            else Log.Warn("启动时驱动检查: " + driver.Message);
+            if (driver.Ok) Log.Info("启动时虚拟屏检查: " + driver.Message);
+            else Log.Info("启动时虚拟屏未就绪（将按配置保持物理屏可用）: " + driver.Message);
         }
-        else if (ParsecVdd.IsDriverPresent() && !Vdd.Open()) Log.Warn(Vdd.LastError ?? "Parsec VDD 打开失败");
+        else if (Settings.VirtualDisplayBackend != VirtualDisplayBackendKind.PhysicalOnly && !Engine.UsesOpenIdd && ParsecVdd.IsDriverPresent() && !Vdd.Open())
+        {
+            Log.Warn(Vdd.LastError ?? "兼容虚拟屏驱动打开失败");
+        }
 
         foreach (var rt in Instances.All)
         {
@@ -150,18 +202,59 @@ public sealed class Hub : IDisposable
             {
                 Log.Info($"启动时自动应用方案「{profile.Name}」(延迟 {Settings.StartupDelaySeconds}s)");
                 await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(Settings.StartupDelaySeconds, 0, 120))).ConfigureAwait(false);
-                if (Engine.Driver.CanApply(profile))
+                if (Settings.VirtualDisplayBackend != VirtualDisplayBackendKind.PhysicalOnly && (Engine.UsesOpenIdd || Engine.Driver.CanApply(profile)))
+                {
                     await Engine.ApplyAsync(profile, automatic: true).ConfigureAwait(false);
+                }
+                else if (Settings.AutoFallbackToPhysical)
+                {
+                    await Engine.ApplyPhysicalFallbackAsync(VirtualDisplays.CurrentSummary().Summary).ConfigureAwait(false);
+                }
                 else
+                {
                     Watchdog.DeferStartup(profile);
+                }
             }
         }
         if (Settings.WatchdogEnabled) Watchdog.Start();
         if (!Headless) Pairing.Start();
-        if (!Headless) Deskflow.Start();
+        if (!Headless) Input.Start();
         if (!Headless) PointerSpeed.Start();
-        if (OperatingSystem.IsWindows()) FileClipboard?.Start();
+        if (OperatingSystem.IsWindows())
+        {
+            NetworkGuard?.Start();
+            FileClipboard?.Start();
+            TabletCursor?.Start();
+        }
         Changed?.Invoke();
+    }
+
+    /// <summary>两台电脑完成 6 位牵手后触发：刷新键鼠引擎与界面状态。</summary>
+    /// <param name="remoteHost">新牵手的对端 IP。</param>
+    /// <param name="peerName">对端电脑显示名。</param>
+    internal void OnPeerHandshaked(string remoteHost, string peerName)
+    {
+        Log.Info($"统一牵手完成: 已与 {peerName} ({remoteHost}) 共享统一密钥（指纹 {Trust.KeyFingerprint}）");
+        if (Input.ActiveEngineMode == InputEngineMode.Native
+            && Input.Legacy.Status.MainCores == 0
+            && Input.EffectiveRole != DeskflowRole.Off)
+            _ = Input.Native.SetRoleAsync(Input.EffectiveRole, remoteHost);
+        Changed?.Invoke();
+    }
+
+    /// <summary>同步各 Sunshine 通道中已配对的投屏客户端证书。</summary>
+    public (int MergedDevices, int UpdatedFiles) SyncStreamingTrustSilently()
+    {
+        try
+        {
+            var paths = Instances.All.Select(r => r.StatePath).ToList();
+            return HandshakeService.SyncStreamingClientTrust(paths);
+        }
+        catch (Exception ex)
+        {
+            Log.Debug("同步多通道投屏客户端信任失败: " + ex.Message);
+            return (0, 0);
+        }
     }
 
     /// <summary>Disables the legacy scheduled tasks and takes over their Sunshine process.</summary>
@@ -242,9 +335,15 @@ public sealed class Hub : IDisposable
         {
             try { Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
         }
-        if (OperatingSystem.IsWindows()) FileClipboard?.Dispose();
+        if (OperatingSystem.IsWindows())
+        {
+            TabletCursor?.Dispose();
+            FileClipboard?.Dispose();
+            NetworkGuard?.Dispose();
+        }
         Standby.Dispose();
         PointerSpeed.Dispose();
+        Input.Dispose();
         Deskflow.Dispose();
         Pairing.Dispose();
         Watchdog.Dispose();

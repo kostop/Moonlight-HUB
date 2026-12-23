@@ -1,0 +1,133 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ic="using:FluentIcons.Avalonia"
+             x:Class="MoonlightHub.UI.Views.InputView">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel>
+            <!-- 1. 键鼠共享（极简主控卡） -->
+            <Border Classes="card">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,12">
+                        <Border x:Name="StatusPill" DockPanel.Dock="Right" Classes="pill" Background="{StaticResource Surface3Brush}">
+                            <TextBlock x:Name="StatusText" Text="—" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}" />
+                        </Border>
+                        <TextBlock Text="键鼠共享" Classes="h2" VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <UniformGrid Columns="3" Margin="-6,0,-6,0">
+                        <Button x:Name="ServerBtn" Margin="6,0" Padding="14,12" Click="Server_Click" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
+                            <StackPanel Orientation="Horizontal">
+                                <ic:SymbolIcon Symbol="Desktop" FontSize="20" Margin="0,0,12,0" VerticalAlignment="Center" />
+                                <StackPanel>
+                                    <TextBlock Text="本机为主控" FontWeight="SemiBold" FontSize="15" />
+                                    <TextBlock Text="用本机键鼠控制对端" Classes="muted" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="ClientBtn" Margin="6,0" Padding="14,12" Click="Client_Click" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
+                            <StackPanel Orientation="Horizontal">
+                                <ic:SymbolIcon Symbol="PhoneLaptop" FontSize="20" Margin="0,0,12,0" VerticalAlignment="Center" />
+                                <StackPanel>
+                                    <TextBlock Text="由对端控制" FontWeight="SemiBold" FontSize="15" />
+                                    <TextBlock x:Name="ClientSub" Text="连接对端电脑" Classes="muted" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="OffBtn" Margin="6,0" Padding="14,12" Click="Off_Click" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
+                            <StackPanel Orientation="Horizontal">
+                                <ic:SymbolIcon Symbol="Power" FontSize="20" Margin="0,0,12,0" VerticalAlignment="Center" />
+                                <StackPanel>
+                                    <TextBlock Text="暂停" FontWeight="SemiBold" FontSize="15" />
+                                    <TextBlock Text="暂时关闭共享" Classes="muted" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Button>
+                    </UniformGrid>
+
+                    <Grid ColumnDefinitions="82,*,Auto,Auto" Margin="0,14,0,0">
+                        <TextBlock Text="对端地址" Classes="muted" VerticalAlignment="Center" />
+                        <TextBox x:Name="RemoteHostBox" Grid.Column="1" Classes="mono" Watermark="例如 10.10.3.136" />
+                        <Button Grid.Column="2" Content="保存" Click="SavePeer_Click" Classes="ghost" Margin="8,0,0,0" />
+                        <Button Grid.Column="3" Content="6 位牵手" Click="OpenHandshake_Click" Classes="primary" Margin="8,0,0,0" />
+                    </Grid>
+                    <TextBlock x:Name="ActionText" Classes="muted" Margin="0,8,0,0" Text="" IsVisible="False" />
+                </StackPanel>
+            </Border>
+
+            <!-- 2. 剪贴板 · 文件快传 · 文件夹共享（一站式极简卡） -->
+            <Border Classes="card">
+                <StackPanel Spacing="10">
+                    <TextBlock Text="共享剪贴板 · 文件快传 · 文件夹共享" Classes="h2" />
+
+                    <StackPanel Spacing="6">
+                        <CheckBox x:Name="NativeClipBox" Click="Option_Click" Content="共享剪贴板（文字与无损原图实时双向同步）" />
+                        <CheckBox x:Name="SmbFileBox" Click="Option_Click" Content="文件快传（复制文件后在对端直接粘贴，单图自动附带位图）" />
+                        <TextBlock x:Name="FileStatusText" Classes="muted" Margin="26,0,0,0" Text="" />
+                    </StackPanel>
+
+                    <Border x:Name="ShareSection" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0" Padding="0,12,0,0">
+                        <StackPanel Spacing="10">
+                            <DockPanel>
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8">
+                                    <Button Content="共享新文件夹…" Click="AddShare_Click" Classes="primary" />
+                                    <Button Content="访问账户…" Click="PeerShareAccount_Click" Classes="ghost" />
+                                    <Button Content="刷新" Click="RefreshShares_Click" Classes="ghost" />
+                                </StackPanel>
+                                <StackPanel>
+                                    <TextBlock Text="文件夹共享" FontWeight="SemiBold" FontSize="14" />
+                                    <TextBlock Classes="muted" Margin="0,2,0,0" Text="点击即可在资源管理器打开对端或本机的共享文件夹。" />
+                                </StackPanel>
+                            </DockPanel>
+
+                            <Grid ColumnDefinitions="82,*">
+                                <TextBlock x:Name="PeerSharesLabel" Text="对端共享" Classes="muted" VerticalAlignment="Top" Margin="0,6,0,0" />
+                                <WrapPanel x:Name="PeerSharesPanel" Grid.Column="1" />
+                            </Grid>
+
+                            <Grid ColumnDefinitions="82,*">
+                                <TextBlock Text="本机共享" Classes="muted" VerticalAlignment="Top" Margin="0,6,0,0" />
+                                <WrapPanel x:Name="LocalSharesPanel" Grid.Column="1" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </Border>
+
+            <!-- 3. 折叠的高级设置（日常无需展开） -->
+            <Expander Header="高级设置（引擎选择 · 触摸隔离 · 实时诊断 · 兼容核心）" IsExpanded="False">
+                <StackPanel Spacing="10" Margin="4,10,4,4">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="键鼠传输引擎" FontWeight="SemiBold" />
+                        <Border Classes="segbar" HorizontalAlignment="Left">
+                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                <RadioButton x:Name="EngineNative" Classes="seg" GroupName="kvm_engine" Content="内置原生引擎（统一密钥加密）" Click="Engine_Click" />
+                                <RadioButton x:Name="EngineLegacy" Classes="seg" GroupName="kvm_engine" Content="兼容 Deskflow 核心" Click="Engine_Click" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel Spacing="6">
+                        <CheckBox x:Name="LinkBox" Click="Option_Click" Content="联动对端：本机切换主控 / 受控时自动把对端切到相反角色" />
+                        <CheckBox x:Name="TouchIsolationBox" Click="Option_Click" Content="平板触摸隔离（平板触控不抢占鼠标）" />
+                        <CheckBox x:Name="ProtectCoreBox" Click="Option_Click" Content="核心防误关保护（拦截外部脚本擅自关闭键鼠共享）" />
+                        <CheckBox x:Name="ManagedBox" Click="Option_Click" Content="兼容模式下由 Moonlight Hub 托管并守护 deskflow-core" />
+                        <CheckBox x:Name="FilterBox" Click="Option_Click" Content="兼容服务端启用触摸过滤包装器与 F24 键盘拉回" />
+                        <CheckBox x:Name="MonitorBox" Click="Option_Click" Content="兼容服务端保持触摸键盘释放监视器运行" />
+                    </StackPanel>
+
+                    <Border Classes="card" Padding="12" Margin="0">
+                        <Grid x:Name="InfoGrid" ColumnDefinitions="140,*" />
+                    </Border>
+
+                    <WrapPanel>
+                        <Button Content="重启兼容核心" Click="ReapplyLegacy_Click" Classes="ghost" Margin="0,0,8,8" />
+                        <Button Content="打开配置目录" Click="OpenConfig_Click" Classes="ghost" Margin="0,0,8,8" />
+                        <Button x:Name="TakeOverBtn" Content="接管旧 Deskflow 自启" Click="TakeOver_Click" Classes="ghost" Margin="0,0,8,8" />
+                        <Button x:Name="RestoreBtn" Content="回退旧 Deskflow 自启" Click="Restore_Click" Classes="danger" Margin="0,0,8,8" />
+                    </WrapPanel>
+                    <TextBlock x:Name="LegacyText" Classes="muted" Text="—" />
+                </StackPanel>
+            </Expander>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

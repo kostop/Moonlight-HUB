@@ -15,6 +15,8 @@ public partial class SettingsView : UserControl, IRefreshable
     private bool _loaded;
     private DateTime _lastAutostart = DateTime.MinValue;
 
+    public SettingsView() : this(App.Instance.MainWin) { }
+
     public SettingsView(MainWindow window)
     {
         _window = window;
@@ -23,7 +25,7 @@ public partial class SettingsView : UserControl, IRefreshable
         // Sunshine paths/instances, profiles, Parsec/driver options, elevation, VDD ping and the Task Scheduler autostart
         // only make sense on Windows; the Linux build keeps the generic settings (close to tray, autostart).
         var win = OperatingSystem.IsWindows();
-        ProfilesCard.IsVisible = win;
+        ProfilesCard.IsVisible = false;
         InstancesCard.IsVisible = win;
         PathsCard.IsVisible = win;
         WinRunTop.IsVisible = win;
