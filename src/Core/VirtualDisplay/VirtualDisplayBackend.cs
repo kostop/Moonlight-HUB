@@ -3,7 +3,7 @@ namespace MoonlightHub.Core;
 /// <summary>虚拟屏驱动后端选择策略。</summary>
 public enum VirtualDisplayBackendKind
 {
-    /// <summary>自动优先开源 IddCx 虚拟屏驱动，其次兼容 Parsec，均不可用时优雅降级为物理主屏直出。</summary>
+    /// <summary>自动优先稳定可用的 Parsec VDD，其次尝试开源 IddCx 虚拟屏驱动。</summary>
     Auto,
     /// <summary>开源 Windows IddCx 虚拟屏驱动（如 Virtual-Display-Driver / SudoVDA / IddSampleDriver，无需 50ms 保活）。</summary>
     OpenIdd,
@@ -40,7 +40,8 @@ public sealed record VirtualDisplayBackendSnapshot(
     bool RequiresKeepAlive = false,
     bool CanInstall = false,
     bool CanRepair = false,
-    string InstanceId = "")
+    string InstanceId = "",
+    bool NeedsReboot = false)
 {
     public bool IsUsable => Health is VirtualDisplayBackendHealth.Ready or VirtualDisplayBackendHealth.Available;
 }

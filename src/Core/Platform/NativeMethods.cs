@@ -80,6 +80,7 @@ public static unsafe class NativeMethods
     // cfgmgr32 device-node status (DN_* / CM_PROB_*)
     public const uint DN_DRIVER_LOADED = 0x00000002;
     public const uint DN_STARTED = 0x00000008;
+    public const uint DN_NEED_RESTART = 0x00000100;
     public const uint DN_HAS_PROBLEM = 0x00000400;
     public const uint CM_PROB_FAILED_START = 10;
     public const uint CM_PROB_DISABLED = 22;

@@ -155,17 +155,17 @@ public sealed class HubSettings
     /// Extend profiles: when a tablet's Moonlight disconnects, keep the virtual display (and the windows on it) and ask
     /// before switching it off, instead of letting Sunshine revert the display configuration a few seconds later.
     /// </summary>
-    public bool ConfirmStandbyOnDisconnect { get; set; } = true;
+    public bool ConfirmStandbyOnDisconnect { get; set; } = false;
     /// <summary>Set once the legacy Sunshine config was copied into the hub data directory.</summary>
     public bool SunshineConfigMigrated { get; set; }
     /// <summary>Switch the pointer speed when the cursor enters another screen (local monitors and Deskflow peers).</summary>
     public bool PointerSpeedEnabled { get; set; } = true;
     /// <summary>Pointer speed (1..20) the user picked per screen ("monitor:&lt;device id&gt;" / "peer:&lt;screen&gt;"); missing = automatic.</summary>
     public Dictionary<string, int> PointerSpeeds { get; set; } = new();
-    /// <summary>虚拟屏驱动策略：自动择优开源 IddCx → 兼容 Parsec → 物理直出。</summary>
+    /// <summary>虚拟屏驱动策略：默认优先稳定可用的 Parsec VDD，连上平板即使用扩展虚拟副屏。</summary>
     public VirtualDisplayBackendKind VirtualDisplayBackend { get; set; } = VirtualDisplayBackendKind.Auto;
-    /// <summary>无可用虚拟屏驱动时，启动自动保持物理主屏投屏运行，不因缺少虚拟屏而阻塞整个 Hub。</summary>
-    public bool AutoFallbackToPhysical { get; set; } = true;
+    /// <summary>无可用虚拟屏驱动时是否自动降级并写入物理主屏方案；默认关闭，保持 extend-1 副屏配置。</summary>
+    public bool AutoFallbackToPhysical { get; set; } = false;
     /// <summary>键鼠与剪贴板引擎模式：默认使用内置原生加密引擎，可选切换回兼容 Deskflow 核心。</summary>
     public InputEngineMode InputEngine { get; set; } = InputEngineMode.Native;
     /// <summary>原生引擎下是否自动同步文本、无损原图与文件剪贴板。</summary>
@@ -174,6 +174,12 @@ public sealed class HubSettings
     public bool TabletHardwareCursor { get; set; } = true;
     /// <summary>原生引擎监听端口（与对端使用统一主密钥双向认证与 AES-256-GCM 加密）。</summary>
     public int NativeKvmPort { get; set; } = 24992;
+    /// <summary>原生引擎受控端过滤 TCP 点击前同步之后迟到的旧序号 UDP 鼠标包（关闭仅用于 A/B 对比，仍记录统计日志）。</summary>
+    public bool NativeKvmDropStaleUdp { get; set; } = true;
+    /// <summary>单屏 Win+D：仅最小化/恢复当前鼠标所在显示器的窗口，不影响其他屏幕及远端电脑。</summary>
+    public bool PerMonitorShowDesktop { get; set; } = true;
+    /// <summary>插上平板 USB 自动无感切换有线串流（拔线自动切回 Wi-Fi）。</summary>
+    public bool AutoUsbTabletStream { get; set; } = true;
 
     [JsonIgnore] public string SunshineDir => Path.GetDirectoryName(SunshineExe) ?? @"D:\YingYong\Sunshine";
     [JsonIgnore] public bool SunshineIsEmbedded => string.Equals(SunshineExe, Paths.EmbeddedSunshineExe, StringComparison.OrdinalIgnoreCase);

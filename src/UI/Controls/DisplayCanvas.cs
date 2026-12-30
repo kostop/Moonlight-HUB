@@ -130,7 +130,7 @@ public sealed class DisplayCanvas : Canvas
     {
         if (SharedDocument != null) return;
         var list = displays.Where(d => d.Active && d.Width > 0).ToList();
-        var sig = string.Join("|", list.Select(d => $"{d.GdiName}:{d.PositionX},{d.PositionY},{d.Width},{d.Height},{d.RefreshRate},{d.Primary},{d.IsParsec}"));
+        var sig = string.Join("|", list.Select(d => $"{d.GdiName}:{d.PositionX},{d.PositionY},{d.Width},{d.Height},{d.RefreshRate},{d.Primary},{d.IsVirtual}"));
         if (sig == _signature) return;
         if (_dragItem != null) return; // do not clobber an in-progress drag
         _signature = sig;
@@ -238,7 +238,7 @@ public sealed class DisplayCanvas : Canvas
 
     private Border DisplayVisual(Item item, DisplayInfo d)
     {
-        var isVirtual = d.IsParsec;
+        var isVirtual = d.IsVirtual;
         var border = new Border
         {
             Width = Math.Max(24, d.Width * _scale - 4),

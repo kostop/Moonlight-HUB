@@ -33,8 +33,12 @@ public sealed class Hub : IDisposable
     public FileClipboardBridge? FileClipboard { get; }
     /// <summary>平板独立硬件光标零延迟直传引擎（绕过视频编解码管线，毫秒级在平板绘制真实光标）。</summary>
     public TabletCursorStreamer? TabletCursor { get; }
+    /// <summary>单屏 Win+D（Windows）：仅最小化/恢复当前鼠标所在显示器的窗口。</summary>
+    public PerMonitorShowDesktop? PerMonitorShowDesktop { get; }
     /// <summary>Windows 无线低延迟与 USB RNDIS 默认路由保护。</summary>
     public NetworkLowLatencyGuard? NetworkGuard { get; }
+    /// <summary>平板 USB RNDIS/NCM 自动无感有线串流守护。</summary>
+    public UsbTabletNetworkGuardian? UsbTabletGuardian { get; }
 
     public event Action? Changed;
     /// <summary>A Moonlight client started pairing with an instance and Sunshine is waiting for the PIN.</summary>
@@ -59,7 +63,6 @@ public sealed class Hub : IDisposable
             new ParsecVddBackend(Vdd, () => Engine.Driver)
         ]);
         Engine.AttachVirtualDisplayManager(VirtualDisplays);
-        Watchdog = new Watchdog(Settings, State, Vdd, Instances, Engine, subscribeSystemEvents: !headless && OperatingSystem.IsWindows());
         Pairing = new PairingMonitor(Settings, Instances);
         Pairing.PairingRequested += req => { try { PairingRequested?.Invoke(req); } catch { } Changed?.Invoke(); };
         Pairing.PairingFinished += (_, _, ok, _) =>
@@ -68,9 +71,13 @@ public sealed class Hub : IDisposable
             Changed?.Invoke();
         };
         Pairing.ClientModeRequested += OnClientModeRequested;
-        Pairing.ClientConnectionChanged += (_, connected) =>
+        Pairing.ClientConnectionChanged += (instanceId, connected) =>
         {
-            if (OperatingSystem.IsWindows()) TabletCursor?.InvalidateTarget();
+            if (OperatingSystem.IsWindows())
+            {
+                TabletCursor?.InvalidateTarget();
+                if (connected) ScheduleAutoWakeVirtualDisplay(instanceId, "Sunshine 客户端连接");
+            }
             Changed?.Invoke();
         };
         Deskflow = new DeskflowManager();
@@ -78,22 +85,41 @@ public sealed class Hub : IDisposable
         PointerSpeed = new PointerSpeedManager(Settings, Deskflow);
         Input.Native.RemoteScreenChanged += PointerSpeed.SetNativeRemoteScreen;
         Input.Native.RemoteSpeedMultiplierProvider = PointerSpeed.GetPeerMultiplier;
-        Standby = new StandbyPrompter(Settings, Instances, Engine, Pairing, () => ActiveProfile);
+        Standby = new StandbyPrompter(
+            Settings, Instances, Engine, Pairing, () => ActiveProfile,
+            isTransportAlive: _ => TabletCursor?.TabletOverlayConfirmed == true);
         Standby.Requested += _ => Changed?.Invoke();
         Standby.Resolved += (_, _) => Changed?.Invoke();
+        Watchdog = new Watchdog(
+            Settings, State, Vdd, Instances, Engine,
+            subscribeSystemEvents: !headless && OperatingSystem.IsWindows(),
+            isIdleDetachSuppressed: Standby.IsSuppressed,
+            triggerIdleAutoStandby: Standby.TriggerIdleAutoStandby);
         Trust.Changed += () => Changed?.Invoke();
         Handshake.SessionChanged += () => Changed?.Invoke();
         Input.Changed += () => Changed?.Invoke();
         Deskflow.Changed += () => Changed?.Invoke();
         if (!headless && OperatingSystem.IsWindows())
         {
-            FileClipboard = new FileClipboardBridge(Deskflow);
-            TabletCursor = new TabletCursorStreamer(Settings, Instances, () =>
+            Func<bool> isOnRemotePeer = () =>
                 Input.ActiveEngineMode == InputEngineMode.Native
                     ? Input.Native.IsControllingRemote
-                    : PointerSpeed.CurrentKey.StartsWith("peer:", StringComparison.OrdinalIgnoreCase));
+                    : PointerSpeed.CurrentKey.StartsWith("peer:", StringComparison.OrdinalIgnoreCase);
+            FileClipboard = new FileClipboardBridge(Deskflow);
+            TabletCursor = new TabletCursorStreamer(Settings, Instances, isOnRemotePeer);
+            Engine.AttachTransportAliveCheck(_ => TabletCursor?.TabletOverlayConfirmed == true);
+            TabletCursor.TabletConnected += ip => ScheduleAutoWakeVirtualDisplayForIp(ip, "平板硬件光标握手");
+            TabletCursor.TabletDetached += (ip, screenOff) =>
+            {
+                if (screenOff) Standby.HandleTabletScreenOff(ip);
+            };
+            PerMonitorShowDesktop = new PerMonitorShowDesktop(isOnRemotePeer);
             Input.Native.RemoteScreenChanged += _ => TabletCursor?.WakeImmediate();
             NetworkGuard = new NetworkLowLatencyGuard();
+            UsbTabletGuardian = new UsbTabletNetworkGuardian(
+                Settings, Instances, NetworkGuard,
+                getCursorLastAckIp: () => TabletCursor?.LastAckIp,
+                suppressStandbyPrompt: Standby.SuppressAll);
             // monitors and their scale may have changed: the per-screen pointer speeds are recomputed
             try { Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged; }
             catch (Exception ex) { Log.Warn("注册显示变化事件失败: " + ex.Message); }
@@ -134,6 +160,45 @@ public sealed class Hub : IDisposable
         runtime.DesiredDd = profile is { IdleOff: true, Mode: ProfileMode.Extend or ProfileMode.VirtualOnly } && runtime.DesiredOutputId.Length > 0
             ? state.InstanceDd.GetValueOrDefault(runtime.Spec.Id) ?? DdOptions.Disabled
             : DdOptions.Disabled;
+    }
+
+    private void ScheduleAutoWakeVirtualDisplayForIp(IPAddress ip, string reason)
+    {
+        var profile = ActiveProfile;
+        if (profile is not { IdleOff: true, Mode: ProfileMode.Extend or ProfileMode.VirtualOnly }) return;
+        var candidates = profile.VirtualDisplays.Take(profile.VirtualCount).Where(v => v.InstanceId > 0).ToList();
+        if (candidates.Count == 0) return;
+
+        var ipStr = ip.ToString();
+        var matching = candidates
+            .Where(v =>
+            {
+                var spec = Settings.Instance(v.InstanceId);
+                return spec != null && Instances.StreamingClientAddresses(spec)
+                    .Any(a => string.Equals(a, ipStr, StringComparison.OrdinalIgnoreCase));
+            })
+            .ToList();
+        var targets = matching.Count > 0 ? matching : candidates.Count == 1 ? candidates : [];
+        foreach (var target in targets)
+            ScheduleAutoWakeVirtualDisplay(target.InstanceId, reason);
+    }
+
+    private void ScheduleAutoWakeVirtualDisplay(int instanceId, string reason)
+    {
+        if (!OperatingSystem.IsWindows() || instanceId <= 0) return;
+        _ = Task.Run(async () =>
+        {
+            // 给 Sunshine 原生 ensure_active 1.2s 时间优先唤醒，避免竞态
+            await Task.Delay(1200).ConfigureAwait(false);
+            try
+            {
+                await Engine.EnsureVirtualDisplayActiveForInstanceAsync(instanceId, reason).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"实例 {instanceId} 自动唤醒虚拟副屏异常: {ex.Message}");
+            }
+        });
     }
 
     /// <summary>React immediately when a client launches a stream with a specific mode (the watchdog also covers this on its 5 s tick).</summary>
@@ -225,8 +290,25 @@ public sealed class Hub : IDisposable
             NetworkGuard?.Start();
             FileClipboard?.Start();
             TabletCursor?.Start();
+            UsbTabletGuardian?.Start();
+            ApplyPerMonitorShowDesktopSetting();
         }
         Changed?.Invoke();
+    }
+
+    /// <summary>根据当前设置实时启停单屏 Win+D 钩子。</summary>
+    public void ApplyPerMonitorShowDesktopSetting()
+    {
+        if (!OperatingSystem.IsWindows() || PerMonitorShowDesktop == null) return;
+        if (Settings.PerMonitorShowDesktop) PerMonitorShowDesktop.Start();
+        else PerMonitorShowDesktop.Stop();
+    }
+
+    /// <summary>根据当前设置立即唤醒平板 USB 有线串流守护。</summary>
+    public void ApplyAutoUsbTabletSetting()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        UsbTabletGuardian?.Wake();
     }
 
     /// <summary>两台电脑完成 6 位牵手后触发：刷新键鼠引擎与界面状态。</summary>
@@ -337,6 +419,8 @@ public sealed class Hub : IDisposable
         }
         if (OperatingSystem.IsWindows())
         {
+            UsbTabletGuardian?.Dispose();
+            PerMonitorShowDesktop?.Dispose();
             TabletCursor?.Dispose();
             FileClipboard?.Dispose();
             NetworkGuard?.Dispose();

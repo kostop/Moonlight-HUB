@@ -106,6 +106,8 @@ public partial class ProfileEditorWindow : Window
                 if (w == vd.Width && h == vd.Height) return;
                 vd.Width = w;
                 vd.Height = h;
+                // 手动改分辨率时取消“跟随客户端分辨率”，避免保存应用后被 LastClientMode 覆盖。
+                if (MatchResBox.IsChecked == true) MatchResBox.IsChecked = false;
                 FillRates(w, h, vd.RefreshRate);
             };
             rate.SelectionChanged += (_, _) => { if (int.TryParse((rate.SelectedItem as string ?? "").Replace(" Hz", ""), out var r)) vd.RefreshRate = r; };

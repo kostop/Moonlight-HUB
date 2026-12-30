@@ -11,8 +11,10 @@ namespace MoonlightHub.Core;
 internal interface IWindowsInputSink : IDisposable
 {
     bool SupportsSecureDesktop { get; }
+    void OnScreenEnter(int x, int y);
     void MoveMouseAbsolute(int x, int y);
     void SendMouseButton(KvmMouseButtonPacket packet);
+    void MoveAndMouseButton(int x, int y, KvmMouseButtonPacket packet);
     void SendMouseWheel(short dx, short dy);
     void SendKey(KvmKeyPacket key);
     void ReleaseAll();
@@ -37,6 +39,8 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
     private const byte OpKey = 4;
     private const byte OpReleaseAll = 5;
     private const byte OpShutdown = 6;
+    private const byte OpMoveAndButton = 7;
+    private const byte OpScreenEnter = 8;
     private const byte AckReady = 0xA5;
 
     private readonly NamedPipeServerStream _pipe;
@@ -86,7 +90,8 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
                 security);
 
             var connectTask = server.WaitForConnectionAsync();
-            helperPid = ProcessUtil.StartAsSessionSystemPid(exe, $"--kvm-injector {pipeName} {Environment.ProcessId}", hidden: true);
+            var logDirArg = Paths.LogDir.Replace("\"", string.Empty);
+            helperPid = ProcessUtil.StartAsSessionSystemPid(exe, $"--kvm-injector {pipeName} {Environment.ProcessId} \"{logDirArg}\"", hidden: true);
             if (helperPid <= 0)
             {
                 server.Dispose();
@@ -124,6 +129,11 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
         }
     }
 
+    public void OnScreenEnter(int x, int y)
+    {
+        if (!TrySendScreenEnter(x, y)) _fallback.OnScreenEnter(x, y);
+    }
+
     public void MoveMouseAbsolute(int x, int y)
     {
         if (!TrySendMove(x, y)) _fallback.MoveMouseAbsolute(x, y);
@@ -132,6 +142,11 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
     public void SendMouseButton(KvmMouseButtonPacket packet)
     {
         if (!TrySendButton(packet)) _fallback.SendMouseButton(packet);
+    }
+
+    public void MoveAndMouseButton(int x, int y, KvmMouseButtonPacket packet)
+    {
+        if (!TrySendMoveAndButton(x, y, packet)) _fallback.MoveAndMouseButton(x, y, packet);
     }
 
     public void SendMouseWheel(short dx, short dy)
@@ -147,6 +162,17 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
     public void ReleaseAll()
     {
         if (!TrySendSimple(OpReleaseAll)) _fallback.ReleaseAll();
+    }
+
+    private bool TrySendScreenEnter(int x, int y)
+    {
+        if (_pipeBroken || _disposed) return false;
+        lock (_writeGate)
+        {
+            if (_pipeBroken || _disposed) return false;
+            EncodeScreenEnter(_txBuf, x, y);
+            return WriteLocked();
+        }
     }
 
     private bool TrySendMove(int x, int y)
@@ -167,6 +193,17 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
         {
             if (_pipeBroken || _disposed) return false;
             EncodeButton(_txBuf, packet);
+            return WriteLocked();
+        }
+    }
+
+    private bool TrySendMoveAndButton(int x, int y, KvmMouseButtonPacket packet)
+    {
+        if (_pipeBroken || _disposed) return false;
+        lock (_writeGate)
+        {
+            if (_pipeBroken || _disposed) return false;
+            EncodeMoveAndButton(_txBuf, x, y, packet);
             return WriteLocked();
         }
     }
@@ -222,6 +259,14 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
 
     // ------------------------------------------------------------------ 12 字节定长编码/解码（供测试复用）
 
+    internal static void EncodeScreenEnter(Span<byte> buf, int x, int y)
+    {
+        buf.Clear();
+        buf[0] = OpScreenEnter;
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(4, 4), x);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(8, 4), y);
+    }
+
     internal static void EncodeMove(Span<byte> buf, int x, int y)
     {
         buf.Clear();
@@ -235,6 +280,16 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
         buf.Clear();
         buf[0] = OpMouseButton;
         buf[1] = (byte)(((byte)packet.Button & 0x7F) | (packet.Down ? 0x80 : 0));
+    }
+
+    /// <summary>单条 12 字节原子定位+按键指令：[op=7][btn|down][0][0][x:int32 LE][y:int32 LE]。</summary>
+    internal static void EncodeMoveAndButton(Span<byte> buf, int x, int y, KvmMouseButtonPacket packet)
+    {
+        buf.Clear();
+        buf[0] = OpMoveAndButton;
+        buf[1] = (byte)(((byte)packet.Button & 0x7F) | (packet.Down ? 0x80 : 0));
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(4, 4), x);
+        BinaryPrimitives.WriteInt32LittleEndian(buf.Slice(8, 4), y);
     }
 
     internal static void EncodeWheel(Span<byte> buf, short dx, short dy)
@@ -259,6 +314,11 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
         shutdown = false;
         switch (buf[0])
         {
+            case OpScreenEnter:
+                sink.OnScreenEnter(
+                    BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(4, 4)),
+                    BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(8, 4)));
+                break;
             case OpMoveAbsolute:
                 sink.MoveMouseAbsolute(
                     BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(4, 4)),
@@ -266,6 +326,12 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
                 break;
             case OpMouseButton:
                 sink.SendMouseButton(new KvmMouseButtonPacket((KvmMouseButtons)(buf[1] & 0x7F), (buf[1] & 0x80) != 0));
+                break;
+            case OpMoveAndButton:
+                sink.MoveAndMouseButton(
+                    BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(4, 4)),
+                    BinaryPrimitives.ReadInt32LittleEndian(buf.Slice(8, 4)),
+                    new KvmMouseButtonPacket((KvmMouseButtons)(buf[1] & 0x7F), (buf[1] & 0x80) != 0));
                 break;
             case OpMouseWheel:
                 sink.SendMouseWheel(
@@ -309,6 +375,9 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
                 hasPendingMove = true;
                 continue;
             }
+            // OpMoveAndButton / OpScreenEnter 自带权威终点坐标，直接覆盖之前合并的普通 Move，避免多注入一次多余移动
+            if (cmd[0] is OpMoveAndButton or OpScreenEnter)
+                hasPendingMove = false;
             if (hasPendingMove)
             {
                 sink.MoveMouseAbsolute(pendingX, pendingY);
@@ -329,6 +398,7 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
         if (args.Length < 2) return 2;
         var pipeName = args[0];
         if (!int.TryParse(args[1], out var parentPid) || parentPid <= 0) return 2;
+        var helperLogDir = args.Length >= 3 ? args[2] : null;
 
         try
         {
@@ -371,6 +441,7 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
         var worker = new Thread(() =>
         {
             using var injector = new WindowsInputInjector(switchInputDesktop: true);
+            injector.SetHelperLogDir(helperLogDir);
             try
             {
                 injector.EnsureActiveInputDesktop(force: true);
@@ -379,6 +450,7 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
 
                 var readBuf = new byte[CommandSize * 340];
                 var buffered = 0;
+                var lastStatsLogTick = Environment.TickCount64;
                 while (!stopCts.IsCancellationRequested && pipe.IsConnected)
                 {
                     var n = pipe.Read(readBuf, buffered, readBuf.Length - buffered);
@@ -393,6 +465,15 @@ internal sealed class WindowsSystemInputBridge : IWindowsInputSink
                     var rem = buffered - completeBytes;
                     if (rem > 0) Buffer.BlockCopy(readBuf, completeBytes, readBuf, 0, rem);
                     buffered = rem;
+
+                    var nowTick = Environment.TickCount64;
+                    if (nowTick - lastStatsLogTick >= 30_000)
+                    {
+                        lastStatsLogTick = nowTick;
+                        var ds = injector.ConsumeDesktopCheckStats();
+                        if (ds.Count > 0)
+                            injector.AppendHelperOrHubLog($"桌面检查30s统计: 调用={ds.Count}, 空闲恢复(>500ms)={ds.IdleCount}, 平均={ds.AvgMs:0.00}ms, 最大={ds.MaxMs:0.00}ms, >=1ms={ds.Over1Ms}");
+                    }
                 }
             }
             catch

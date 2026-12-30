@@ -27,13 +27,16 @@ public sealed class PointerSpeedManager : IDisposable
         public int Speed => ManualSpeed ?? AutoSpeed;
     }
 
+    /// <summary>当前光标所在显示器的缓存矩形（不可变引用，供 WH_MOUSE_LL 无锁读）。</summary>
+    private sealed record CachedMonitorRect(int Left, int Top, int Right, int Bottom);
+
     private readonly HubSettings _settings;
     private readonly DeskflowManager _deskflow;
     private readonly object _gate = new();
     private readonly AutoResetEvent _wake = new(false);
     private Thread? _thread;
     private volatile bool _stop;
-    private List<(IntPtr Monitor, ScreenSpeed Screen)> _monitors = new();
+    private List<(IntPtr Monitor, ScreenSpeed Screen, CachedMonitorRect Rect)> _monitors = new();
     private List<ScreenSpeed> _peers = new();
     private DateTime _lastRebuildUtc = DateTime.MinValue;
     private List<DisplayInfo> _displays = new();
@@ -43,13 +46,61 @@ public sealed class PointerSpeedManager : IDisposable
     private FileStream? _logStream;
     private string? _remoteScreen;
     private string? _nativeRemoteScreen;
+    private volatile bool _onRemotePeer;
+    private volatile CachedMonitorRect? _activeRect;
+    private long _crossHintPacked;
+    private int _hasCrossHint;
+    private int _crossingWakePending;
     private int? _corePid;
+
+    /// <summary>将二维物理坐标（支持负坐标副屏）无损打包为单个 64 位整数。</summary>
+    internal static long PackPoint(int x, int y) => ((long)x << 32) | (uint)y;
+
+    /// <summary>解包 <see cref="PackPoint"/> 生成的 64 位坐标。</summary>
+    internal static (int X, int Y) UnpackPoint(long packed) => ((int)(packed >> 32), unchecked((int)packed));
+
+    /// <summary>判定物理屏幕坐标是否仍在半开显示器矩形 [left, right) × [top, bottom) 内。</summary>
+    internal static bool IsPointInsideRect(int x, int y, int left, int top, int right, int bottom)
+        => x >= left && x < right && y >= top && y < bottom;
+
+    /// <summary>判定本次坐标变化是否跨出当前缓存显示器矩形，需要立即唤醒切速线程。</summary>
+    internal static bool ShouldWakeForMonitorCrossing(
+        bool enabled, bool onRemotePeer, bool hasActiveRect,
+        int x, int y, int left, int top, int right, int bottom)
+        => enabled && !onRemotePeer && hasActiveRect && !IsPointInsideRect(x, y, left, top, right, bottom);
+
+    /// <summary>
+    /// 由 WH_MOUSE_LL 本地移动回调调用（零锁、零系统调用）：仅在光标跨出当前缓存显示器矩形时
+    /// 写入已提交坐标提示（规避 win32k 尚未提交 GetCursorPos 的 0.3–1.7ms 竞态）并立刻唤醒切速线程。
+    /// </summary>
+    public void NotifyLocalCursorPosition(int x, int y)
+    {
+        if (_stop) return;
+        var rect = _activeRect;
+        if (rect == null) return;
+        if (!ShouldWakeForMonitorCrossing(
+                _settings.PointerSpeedEnabled, _onRemotePeer, hasActiveRect: true,
+                x, y, rect.Left, rect.Top, rect.Right, rect.Bottom))
+            return;
+        Volatile.Write(ref _crossHintPacked, PackPoint(x, y));
+        Volatile.Write(ref _hasCrossHint, 1);
+        if (Interlocked.CompareExchange(ref _crossingWakePending, 1, 0) == 0)
+        {
+            try { _wake.Set(); } catch { }
+        }
+    }
 
     /// <summary>由内置原生 KVM 引擎直接同步当前跨屏目标（不依赖 deskflow-core.log）。</summary>
     /// <param name="screen">进入的对端屏幕名；返回本机或断开传 null。</param>
     public void SetNativeRemoteScreen(string? screen)
     {
-        lock (_gate) _nativeRemoteScreen = string.IsNullOrWhiteSpace(screen) ? null : screen.Trim();
+        var trimmed = string.IsNullOrWhiteSpace(screen) ? null : screen.Trim();
+        lock (_gate)
+        {
+            _nativeRemoteScreen = trimmed;
+            _onRemotePeer = _nativeRemoteScreen != null || _remoteScreen != null;
+            if (_onRemotePeer) _activeRect = null;
+        }
         try { _wake.Set(); } catch { }
     }
 
@@ -134,7 +185,13 @@ public sealed class PointerSpeedManager : IDisposable
     public void Start()
     {
         if (!OperatingSystem.IsWindows() || _thread != null) return;
-        _thread = new Thread(Loop) { IsBackground = true, Name = "PointerSpeed" };
+        WindowsInputHook.LocalMouseMoved += NotifyLocalCursorPosition;
+        _thread = new Thread(Loop)
+        {
+            IsBackground = true,
+            Name = "PointerSpeed",
+            Priority = ThreadPriority.AboveNormal
+        };
         _thread.Start();
     }
 
@@ -172,7 +229,9 @@ public sealed class PointerSpeedManager : IDisposable
                 Log.Debug("鼠标速度: " + ex.Message);
                 Thread.Sleep(1000);
             }
-            _wake.WaitOne(20);
+            // 若 Tick 期间又收到一次快速跨屏提示，立即复跑下一轮，不等待 20ms
+            if (Volatile.Read(ref _hasCrossHint) == 0)
+                _wake.WaitOne(20);
         }
     }
 
@@ -180,6 +239,9 @@ public sealed class PointerSpeedManager : IDisposable
     {
         if (!_settings.PointerSpeedEnabled)
         {
+            _activeRect = null;
+            Volatile.Write(ref _hasCrossHint, 0);
+            Volatile.Write(ref _crossingWakePending, 0);
             RestoreBaseline();
             CurrentKey = string.Empty;
             Thread.Sleep(450);
@@ -193,8 +255,12 @@ public sealed class PointerSpeedManager : IDisposable
         lock (_gate)
         {
             var activeRemote = _nativeRemoteScreen ?? _remoteScreen;
+            _onRemotePeer = activeRemote != null;
             if (activeRemote != null)
             {
+                _activeRect = null;
+                Volatile.Write(ref _hasCrossHint, 0);
+                Volatile.Write(ref _crossingWakePending, 0);
                 var index = _peers.FindIndex(p => p.Label.Equals(activeRemote, StringComparison.OrdinalIgnoreCase));
                 screen = index >= 0 ? _peers[index] : null;
                 var peer = _deskflow.PeerHub;
@@ -210,14 +276,29 @@ public sealed class PointerSpeedManager : IDisposable
             }
             else
             {
-                if (!GetCursorPos(out var pt)) return;
+                // 优先消费 WH_MOUSE_LL 传入的已提交坐标提示（规避刚唤醒时 GetCursorPos 仍滞后的竞态）；
+                // 先读完提示再清 _crossingWakePending，防止并发二次跨屏丢失唤醒。
+                POINT pt;
+                if (Interlocked.Exchange(ref _hasCrossHint, 0) != 0)
+                {
+                    var (hx, hy) = UnpackPoint(Volatile.Read(ref _crossHintPacked));
+                    Volatile.Write(ref _crossingWakePending, 0);
+                    pt = new POINT { X = hx, Y = hy };
+                }
+                else
+                {
+                    Volatile.Write(ref _crossingWakePending, 0);
+                    if (!GetCursorPos(out pt)) return;
+                }
                 var monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
                 var found = _monitors.FirstOrDefault(m => m.Monitor == monitor);
                 if (found.Screen == null)
                 {
+                    _activeRect = null;
                     _lastRebuildUtc = DateTime.MinValue; // a monitor we have not seen: topology changed
                     return;
                 }
+                _activeRect = found.Rect;
                 screen = found.Screen;
                 key = screen.Key;
             }
@@ -244,14 +325,15 @@ public sealed class PointerSpeedManager : IDisposable
             try { _displays = DisplayManager.Enumerate(); } catch { }
         }
 
-        var monitors = new List<(IntPtr Handle, string Device, bool Primary, double Scale)>();
+        var monitors = new List<(IntPtr Handle, string Device, bool Primary, double Scale, CachedMonitorRect Rect)>();
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (h, _, _, _) =>
         {
             var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>() };
             if (GetMonitorInfo(h, ref info))
             {
                 var scale = GetDpiForMonitor(h, 0, out var dpi, out _) == 0 && dpi > 0 ? dpi / 96.0 : 1.0;
-                monitors.Add((h, info.szDevice, (info.dwFlags & 1) != 0, scale));
+                var rect = new CachedMonitorRect(info.rcLeft, info.rcTop, info.rcRight, info.rcBottom);
+                monitors.Add((h, info.szDevice, (info.dwFlags & 1) != 0, scale, rect));
             }
             return true;
         }, IntPtr.Zero);
@@ -263,13 +345,13 @@ public sealed class PointerSpeedManager : IDisposable
         if (physicalPrimary.Device != null) reference = physicalPrimary.Scale;
         else if (monitors.Where(m => !IsParsec(m.Device)).Select(m => m.Scale).DefaultIfEmpty(0).Min() is var min && min > 0) reference = min;
 
-        var list = new List<(IntPtr, ScreenSpeed)>();
+        var list = new List<(IntPtr, ScreenSpeed, CachedMonitorRect)>();
         foreach (var m in monitors)
         {
             var d = _displays.FirstOrDefault(x => x.GdiName.Equals(m.Device, StringComparison.OrdinalIgnoreCase));
             var key = "monitor:" + (string.IsNullOrEmpty(d?.SunshineDeviceId) ? m.Device : d!.SunshineDeviceId);
             var label = d != null ? $"{d.Label} ({m.Device.Replace(@"\\.\", string.Empty)})" : m.Device;
-            list.Add((m.Handle, Make(key, label, m.Scale / reference, m.Scale, false)));
+            list.Add((m.Handle, Make(key, label, m.Scale / reference, m.Scale, false), m.Rect));
         }
 
         var peers = new List<ScreenSpeed>();
@@ -519,6 +601,9 @@ public sealed class PointerSpeedManager : IDisposable
     public void Dispose()
     {
         _stop = true;
+        _activeRect = null;
+        if (OperatingSystem.IsWindows())
+            WindowsInputHook.LocalMouseMoved -= NotifyLocalCursorPosition;
         try { _wake.Set(); } catch { }
         _thread?.Join(1000);
         try { _wake.Dispose(); } catch { }

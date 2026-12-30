@@ -23,12 +23,17 @@ public sealed class ProfileEngine
     private readonly SemaphoreSlim _busy = new(1, 1);
     private readonly SemaphoreSlim _contentScaleChanges = new(1, 1);
     private VirtualDisplayManager? _virtualDisplays;
+    private Func<int, bool>? _isTransportAlive;
 
     internal VddRecovery Driver { get; }
 
     /// <summary>挂载驱动无关虚拟屏管理器，使开源 IddCx (MttVDD) 成为与 Parsec 对等的第一公民后端。</summary>
     /// <param name="manager">虚拟屏管理器。</param>
     public void AttachVirtualDisplayManager(VirtualDisplayManager manager) => _virtualDisplays = manager;
+
+    /// <summary>注入独立传输层存活检测（如平板硬件光标回执），防止日志噪音误判空闲而停用正在串流的虚拟副屏。</summary>
+    /// <param name="isTransportAlive">传入实例编号，返回该实例关联的客户端传输通道是否仍存活。</param>
+    public void AttachTransportAliveCheck(Func<int, bool> isTransportAlive) => _isTransportAlive = isTransportAlive;
 
     /// <summary>当前生效的虚拟屏后端是否为内置开源 IddCx (MttVDD，无需 Parsec / 无需保活)。</summary>
     public bool UsesOpenIdd => _virtualDisplays?.SelectActiveBackend() is IddVirtualDisplayBackend;
@@ -211,7 +216,7 @@ public sealed class ProfileEngine
         if (spec == null) return null;
         var displays = DisplayManager.Enumerate();
         var display = displays.FirstOrDefault(d => d.Active && d.SunshineDeviceId.Equals(outputId, StringComparison.OrdinalIgnoreCase));
-        if (display == null || !display.IsParsec || !display.IsReady) return null;
+        if (display == null || !IsManagedVirtual(display) || !display.IsReady) return null;
         if (DisplayManager.ValidateLayoutTargets(new[] { new LayoutItem(display) }, displays) is { } targetError)
         {
             Log.Warn("拒绝匹配客户端显示模式: " + targetError);
@@ -280,7 +285,7 @@ public sealed class ProfileEngine
         if (spec.ContentScalePercent != 100 && !string.IsNullOrEmpty(gdiName) &&
             !DisplayManager.GetModes(gdiName, w, h).Any(m => m.Orientation == 0))
         {
-            var current = DisplayManager.Enumerate().FirstOrDefault(d => d.GdiName == gdiName && d.IsParsec && d.IsReady);
+            var current = DisplayManager.Enumerate().FirstOrDefault(d => d.GdiName == gdiName && IsManagedVirtual(d) && d.IsReady);
             (w, h) = current != null ? (current.Width, current.Height) : ResolveOutputResolution(profile, spec, gdiName);
         }
         var hz = ResolveHz(profile, spec, gdiName, w, h);
@@ -290,10 +295,11 @@ public sealed class ProfileEngine
         var clientFps = ClientFps(spec);
         int? manualHz = profile.MatchClientFps && clientFps > 0 && hz == clientFps ? null : hz;
         var configuration = profile.Mode == ProfileMode.VirtualOnly ? "ensure_only_display" : "ensure_active";
-        // Extend: a dropped connection keeps the session and the display; the hub asks before switching it off
-        // (VirtualOnly keeps reverting on disconnect: the physical displays are off there, a prompt would not be seen)
-        var ask = _settings.ConfirmStandbyOnDisconnect && profile.Mode == ProfileMode.Extend;
-        return new DdOptions(configuration, w, h, manualHz, RevertOnDisconnect: !ask, RevertDelayMs: ask ? 500 : 3000);
+        // Extend: always keep the session and display on disconnect so MoonlightHub owns the exact timeout
+        // (1-minute auto-close on regular disconnect, ~1s fast-close on explicit screen-off MHCD reason=1).
+        // VirtualOnly keeps reverting on disconnect because physical displays are off there.
+        var keepOnDisconnect = profile.Mode == ProfileMode.Extend;
+        return new DdOptions(configuration, w, h, manualHz, RevertOnDisconnect: !keepOnDisconnect, RevertDelayMs: keepOnDisconnect ? 500 : 3000);
     }
 
     /// <summary>Switches an idle virtual display off (keeps it connected). Returns true when something was detached.</summary>
@@ -303,6 +309,118 @@ public sealed class ProfileEngine
         var r = DisplayManager.ApplyLayout(new[] { new LayoutItem(display) { Attached = false } });
         Log.Info($"副屏待机: 停用 {display.GdiName}{(r.Success ? "成功" : "失败")}（{reason}）: {r}");
         return r.Success;
+    }
+
+    /// <summary>纯内存判定：平板连接后是否应由 Hub 兜底唤醒处于待机状态的虚拟副屏（供单元测试验证）。</summary>
+    internal static bool ShouldAutoWakeStandbyVirtualDisplay(
+        bool idleOff,
+        ProfileMode mode,
+        bool hasVirtualDisplay,
+        bool isDisplayActiveAndReady,
+        bool isClientStreamingOrAlive)
+        => idleOff
+            && mode is ProfileMode.Extend or ProfileMode.VirtualOnly
+            && hasVirtualDisplay
+            && !isDisplayActiveAndReady
+            && isClientStreamingOrAlive;
+
+    /// <summary>
+    /// 客户端连接后的双保险自动唤醒：若对应虚拟副屏仍处于待机（未激活），则立即启用并恢复布局与 DPI；
+    /// 若已处于激活就绪状态则直接返回 true（零闪烁、零干扰）。
+    /// </summary>
+    /// <param name="instanceId">已连接的 Sunshine 实例编号。</param>
+    /// <param name="reason">触发来源说明（用于日志）。</param>
+    public async Task<bool> EnsureVirtualDisplayActiveForInstanceAsync(int instanceId, string reason)
+    {
+        var profile = _settings.Profile(_state.ActiveProfileId);
+        if (profile is not { IdleOff: true, Mode: ProfileMode.Extend or ProfileMode.VirtualOnly }) return false;
+        var spec = profile.VirtualDisplays.Take(profile.VirtualCount).FirstOrDefault(v => v.InstanceId == instanceId);
+        if (spec == null) return false;
+
+        var displays = DisplayManager.Enumerate();
+        var d = displays.FirstOrDefault(x => IsManagedVirtual(x) && x.ParsecSlot == spec.Slot);
+        if (d is { Active: true, IsReady: true }) return true;
+        if (!ShouldAutoWakeStandbyVirtualDisplay(
+                profile.IdleOff,
+                profile.Mode,
+                hasVirtualDisplay: d != null,
+                isDisplayActiveAndReady: d is { Active: true, IsReady: true },
+                isClientStreamingOrAlive: IsInstanceStreaming(instanceId)))
+            return false;
+
+        if (!await _busy.WaitAsync(0).ConfigureAwait(false)) return false;
+        try
+        {
+            displays = DisplayManager.Enumerate();
+            d = displays.FirstOrDefault(x => IsManagedVirtual(x) && x.ParsecSlot == spec.Slot);
+            if (d is { Active: true, IsReady: true }) return true;
+            if (!ShouldAutoWakeStandbyVirtualDisplay(
+                    profile.IdleOff,
+                    profile.Mode,
+                    hasVirtualDisplay: d != null,
+                    isDisplayActiveAndReady: d is { Active: true, IsReady: true },
+                    isClientStreamingOrAlive: IsInstanceStreaming(instanceId)))
+                return false;
+
+            var code = DisplayManager.ActivateDisplays([d!], displays);
+            if (code != 0)
+            {
+                Log.Warn($"自动打开虚拟屏 #{spec.Slot + 1} 失败 ({code})（{reason}）");
+                return false;
+            }
+            displays = DisplayManager.WaitFor(
+                l => l.Any(x => IsManagedVirtual(x) && x.ParsecSlot == spec.Slot && x.IsReady),
+                TimeSpan.FromSeconds(8));
+            var ready = displays.FirstOrDefault(x => IsManagedVirtual(x) && x.ParsecSlot == spec.Slot && x.IsReady);
+            if (ready == null)
+            {
+                Log.Warn($"自动打开虚拟屏 #{spec.Slot + 1} 超时未就绪（{reason}）");
+                return false;
+            }
+
+            var result = new ApplyResult();
+            if (profile.Mode == ProfileMode.Extend)
+            {
+                var primary = displays.FirstOrDefault(x => !x.IsVirtual && x.Active && x.Primary)
+                    ?? displays.FirstOrDefault(x => !x.IsVirtual && x.Active);
+                ApplyExtendLayout(result, profile, [spec], [ready], primary, displays);
+            }
+            else
+            {
+                var (rw, rh) = ResolveResolution(profile, spec, ready.GdiName);
+                var hz = ResolveHz(profile, spec, ready.GdiName, rw, rh);
+                var mode = PendingOrTargetMode(ready, rw, rh, hz, result, spec);
+                var lr = DisplayManager.ApplyLayout([new LayoutItem(ready)
+                {
+                    Attached = true,
+                    Primary = true,
+                    Width = mode.Width,
+                    Height = mode.Height,
+                    RefreshRate = mode.RefreshRate,
+                    Orientation = 0,
+                    X = 0,
+                    Y = 0
+                }]);
+                result.Success = lr.Success;
+            }
+
+            if (spec.WindowsScalePercent > 0)
+            {
+                var after = DisplayManager.Enumerate().FirstOrDefault(x => IsManagedVirtual(x) && x.ParsecSlot == spec.Slot && x.IsReady);
+                if (after != null && PointerSpeedManager.GetWindowsScalePercent(after.GdiName) != spec.WindowsScalePercent)
+                {
+                    var dpi = DisplayDpiScale.TrySet(after, spec.WindowsScalePercent);
+                    if (dpi.Ok) spec.ContentScaleCurrentDpiPercent = spec.WindowsScalePercent;
+                }
+            }
+
+            Log.Info($"客户端已连接，自动打开待机中的虚拟屏 #{spec.Slot + 1}（{reason}，布局={(result.Success ? "ok" : "失败")}）");
+            return result.Success;
+        }
+        finally
+        {
+            _busy.Release();
+        }
     }
 
     /// <summary>
@@ -318,7 +436,7 @@ public sealed class ProfileEngine
         var profile = _settings.Profile(_state.ActiveProfileId);
         if (profile == null || !profile.RememberManualPosition || profile.Mode != ProfileMode.Extend) return false;
         var active = displays.Where(d => d.Active && d.IsReady).ToList();
-        var physical = active.Where(d => !d.IsParsec).ToList();
+        var physical = active.Where(d => !d.IsVirtual).ToList();
         if (physical.Count == 0 || !physical.Any(d => d.Primary))
         {
             Log.Info("忽略当前布局快照：没有激活的物理主屏（显示器可能正在重新连接）");
@@ -336,7 +454,7 @@ public sealed class ProfileEngine
                 return false;
             }
         }
-        foreach (var v in active.Where(d => d.IsParsec))
+        foreach (var v in active.Where(d => IsManagedVirtual(d)))
         {
             if (physical.Any(p => Overlaps(v, p)))
             {
@@ -348,7 +466,7 @@ public sealed class ProfileEngine
         var changed = false;
         foreach (var spec in profile.VirtualDisplays)
         {
-            var d = active.FirstOrDefault(x => x.IsParsec && x.ParsecSlot == spec.Slot);
+            var d = active.FirstOrDefault(x => IsManagedVirtual(x) && x.ParsecSlot == spec.Slot);
             if (d == null) continue;
             if (spec.Placement == Placement.Custom && spec.X == d.PositionX && spec.Y == d.PositionY) continue;
             spec.Placement = Placement.Custom;
@@ -408,7 +526,7 @@ public sealed class ProfileEngine
                     return result;
                 }
             }
-            _state.LastAppliedActiveIds = displays.Where(d => d.IsReady && !d.IsParsec).Select(d => d.SunshineDeviceId).ToList();
+            _state.LastAppliedActiveIds = displays.Where(d => d.IsReady && !d.IsVirtual).Select(d => d.SunshineDeviceId).ToList();
             _state.Save();
             result.Success = true;
             result.Messages.Add("已恢复显示器重连前的位置和主屏");
@@ -881,7 +999,7 @@ public sealed class ProfileEngine
             ? a.SunshineDeviceId.Equals(b.SunshineDeviceId, StringComparison.OrdinalIgnoreCase)
             : a.AdapterId.Same(b.AdapterId) && a.TargetId == b.TargetId;
 
-        var off = before.Where(b => !displays.Any(d => !d.IsParsec && d.Active && Same(d, b))).ToList();
+        var off = before.Where(b => !displays.Any(d => !d.IsVirtual && d.Active && Same(d, b))).ToList();
         // 合盖/省电时 Windows 会关闭笔记本内屏；它不是主屏时不要为了“恢复”它反复改拓扑，
         // 否则 Parsec 虚拟屏会在拓扑切换中再次被驱动移除。
         var keepOff = off.Where(b => b.IsInternalPanel && !b.Primary).ToList();
@@ -900,13 +1018,13 @@ public sealed class ProfileEngine
                 var extend = DisplayManager.SetTopology(NativeMethods.SDC_TOPOLOGY_EXTEND);
                 Step(result, $"扩展拓扑: {extend}");
             }
-            displays = DisplayManager.WaitFor(l => off.All(b => l.Any(d => !d.IsParsec && d.IsReady && Same(d, b))), TimeSpan.FromSeconds(10));
+            displays = DisplayManager.WaitFor(l => off.All(b => l.Any(d => !d.IsVirtual && d.IsReady && Same(d, b))), TimeSpan.FromSeconds(10));
         }
 
         var items = new List<LayoutItem>();
         foreach (var b in before)
         {
-            var d = displays.FirstOrDefault(x => !x.IsParsec && x.IsReady && Same(x, b));
+            var d = displays.FirstOrDefault(x => !x.IsVirtual && x.IsReady && Same(x, b));
             if (d == null) continue;
             long now = (long)d.Width * d.Height, was = (long)b.Width * b.Height;
             var downgraded = now < was || now == was && d.RefreshRate < b.RefreshRate - 1;
@@ -934,9 +1052,9 @@ public sealed class ProfileEngine
             Step(result, $"⚠ 显式启用失败 ({code})，改用扩展拓扑");
             DisplayManager.SetTopology(NativeMethods.SDC_TOPOLOGY_EXTEND);
         }
-        var slots = displays.Where(d => d.IsParsec).Select(d => d.ParsecSlot).ToList();
+        var slots = displays.Where(IsManagedVirtual).Select(d => d.ParsecSlot).ToList();
         bool AllReady(List<DisplayInfo> current) => !DisplayManager.SharesPhysicalSource(current) &&
-            slots.All(slot => current.Any(d => d.IsParsec && d.ParsecSlot == slot && d.IsReady));
+            slots.All(slot => current.Any(d => IsManagedVirtual(d) && d.ParsecSlot == slot && d.IsReady));
         var ready = DisplayManager.WaitFor(AllReady, TimeSpan.FromSeconds(15));
         if (AllReady(ready)) Step(result, "✓ 虚拟屏已启用");
         return ready;
@@ -952,6 +1070,7 @@ public sealed class ProfileEngine
 
     public bool NeedsReplug(Profile profile, VirtualDisplaySpec spec, DisplayInfo d)
     {
+        if (UsesOpenIdd) return false;
         var (w, h) = ResolveResolution(profile, spec, d.GdiName);
         return NeedsReplug(d, w, h);
     }
@@ -964,12 +1083,22 @@ public sealed class ProfileEngine
     /// <param name="spec">需要检查的虚拟屏设置。</param>
     public bool IsSpecStreaming(VirtualDisplaySpec spec) => spec.InstanceId > 0 && IsInstanceStreaming(spec.InstanceId);
 
+    /// <summary>日志记录 CLIENT DISCONNECTED 后保留短暂缓冲，避免瞬时重连被误判空闲。</summary>
+    internal static readonly TimeSpan DisconnectGraceDuration = TimeSpan.FromSeconds(6);
+
     /// <summary>检查 Sunshine 实例是否仍有真实客户端连接；只有 /serverinfo 忙碌但没有 RTSP 连接时按空闲处理。</summary>
     /// <param name="instanceId">Sunshine 实例编号。</param>
     public bool IsInstanceStreaming(int instanceId)
     {
         var inst = _settings.Instance(instanceId);
-        if (inst == null || _instances.Get(inst).State != InstanceState.Streaming) return false;
+        if (inst == null) return false;
+        // 独立硬件光标回执存活说明平板仍在实时串流，即使 Sunshine 日志被刷屏或状态瞬时抖动也绝不停用副屏。
+        if (_isTransportAlive?.Invoke(instanceId) == true)
+        {
+            lock (_lastLiveStreamUtc) _lastLiveStreamUtc[inst.Id] = DateTime.UtcNow;
+            return true;
+        }
+        if (_instances.Get(inst).State != InstanceState.Streaming) return false;
 
         // RTSP 端口并不始终保有 TCP 连接；以 Sunshine 日志里的客户端连接事件为准。
         var connected = _instances.LoggedClientConnected(inst);
@@ -984,7 +1113,7 @@ public sealed class ProfileEngine
             {
                 // 日志已记录断开时再等一小段时间，避免客户端重连瞬间被切走。
                 if (!_lastLiveStreamUtc.TryGetValue(inst.Id, out var since)) _lastLiveStreamUtc[inst.Id] = since = DateTime.UtcNow;
-                return (DateTime.UtcNow - since) < TimeSpan.FromSeconds(20);
+                return (DateTime.UtcNow - since) < DisconnectGraceDuration;
             }
             // 日志还没写出连接事件时按仍在串流处理，宁可多等也不要停用正在用的虚拟屏。
             return true;
@@ -1051,6 +1180,11 @@ public sealed class ProfileEngine
     /// </summary>
     public async Task<(bool Ok, string Message)> ReplugAsync(int slot, string reason)
     {
+        if (UsesOpenIdd)
+        {
+            ClearPendingReplug(slot);
+            return (true, "开源 IddCx 虚拟屏无需 Parsec 重新插拔");
+        }
         if (IsSlotStreaming(slot))
         {
             RequestReplug(slot, reason);
@@ -1086,6 +1220,7 @@ public sealed class ProfileEngine
     /// <summary>After the custom mode table changed: re-plug every present virtual display now, or once it is idle.</summary>
     public async Task<string> RefreshModesAsync(string reason)
     {
+        if (UsesOpenIdd) return "内置开源虚拟屏已更新模式配置";
         var notes = new List<string>();
         foreach (var d in DisplayManager.Enumerate().Where(d => d.IsParsec && d.ParsecSlot >= 0).OrderBy(d => d.ParsecSlot).ToList())
         {
@@ -1146,7 +1281,7 @@ public sealed class ProfileEngine
             if (profile == null || spec == null) return (false, "当前方案没有这块虚拟屏");
             if (profile.Mode is ProfileMode.Clone or ProfileMode.MainOnly) return (false, "真实缩放需要独立的副屏");
             var displays = DisplayManager.Enumerate();
-            var display = displays.FirstOrDefault(d => d.IsParsec && d.ParsecSlot == slot && d.IsReady);
+            var display = displays.FirstOrDefault(d => IsManagedVirtual(d) && d.ParsecSlot == slot && d.IsReady);
             if (display == null) return (false, "连接这块副屏后可调整真实缩放比例");
             var error = DisplayManager.ValidateLayoutTargets([new LayoutItem(display)], displays);
             if (error != null) return (false, error);
@@ -1173,7 +1308,7 @@ public sealed class ProfileEngine
     {
         var spec = _settings.Profile(_state.ActiveProfileId)?.VirtualDisplays.FirstOrDefault(v => v.Slot == slot);
         if (spec?.WindowsScalePercent is not > 0) return;
-        var display = DisplayManager.Enumerate().FirstOrDefault(d => d.IsParsec && d.ParsecSlot == slot && d.IsReady);
+        var display = DisplayManager.Enumerate().FirstOrDefault(d => IsManagedVirtual(d) && d.ParsecSlot == slot && d.IsReady);
         if (display == null || PointerSpeedManager.GetWindowsScalePercent(display.GdiName) == spec.WindowsScalePercent) return;
         var applied = await SetVirtualContentScaleAsync(slot, spec.WindowsScalePercent).ConfigureAwait(false);
         if (!applied.Ok) Log.Warn("恢复副屏 DPI: " + applied.Message);
@@ -1189,13 +1324,13 @@ public sealed class ProfileEngine
         if (profile.ComposeRefreshRate > hz) profile.ComposeRefreshRate = 0;
         _settings.Save();
         Log.Info($"用户把虚拟屏 #{slot + 1} 的刷新率设为 {hz}Hz（记入方案「{profile.Name}」）");
-        var display = DisplayManager.Enumerate().FirstOrDefault(d => d.IsParsec && d.ParsecSlot == slot);
+        var display = DisplayManager.Enumerate().FirstOrDefault(d => IsManagedVirtual(d) && d.ParsecSlot == slot);
         var (w, h) = ResolveResolution(profile, spec, display?.GdiName);
         var published = KnownRates(slot, display?.IsReady == true ? display.GdiName : null, w, h);
         var streaming = IsSpecStreaming(spec);
         var r = await ApplyAsync(profile, automatic: true).ConfigureAwait(false);
         if (!r.Success) return (false, r.Summary);
-        var target = TargetHz(profile, spec, DisplayManager.Enumerate().FirstOrDefault(d => d.IsParsec && d.ParsecSlot == slot));
+        var target = TargetHz(profile, spec, DisplayManager.Enumerate().FirstOrDefault(d => IsManagedVirtual(d) && d.ParsecSlot == slot));
         if (!published.Contains(hz) && ParsecModes.RegisteredRates(w, h).Contains(hz))
         {
             return (true, streaming
@@ -1205,6 +1340,10 @@ public sealed class ProfileEngine
         if (target != hz) return (true, $"已记入方案；因跟随客户端帧率/合成刷新率，实际使用 {target}Hz");
         return (true, $"虚拟屏 #{slot + 1} → {target}Hz");
     }
+
+    /// <summary>判断是否应在手动设置分辨率时关闭“跟随客户端分辨率”（即使方案值已相等但被客户端模式覆盖时也要关闭）。</summary>
+    internal static bool ShouldDisableAutoMatch(Profile profile, VirtualDisplaySpec spec, int width, int height, (int Width, int Height) effective)
+        => profile.AutoMatchClientResolution && (spec.Width != width || spec.Height != height || effective != (width, height));
 
     /// <summary>用户从显示布局选择虚拟屏的完整模式：写入方案、应用分辨率并处理驱动重新插拔。</summary>
     /// <param name="slot">虚拟屏槽位，从零开始。</param>
@@ -1216,12 +1355,13 @@ public sealed class ProfileEngine
         if (width < 320 || height < 240 || hz is < 24 or > 500) return (false, "分辨率或刷新率无效");
         var profile = _settings.Profile(_state.ActiveProfileId);
         var spec = profile?.VirtualDisplays.FirstOrDefault(v => v.Slot == slot);
-        if (profile == null || spec == null) return (false, "当前方案没有这块虚拟屏");
+        if (profile == null || spec == null) return (false, "当前方案没有这块��拟屏");
         if (profile.Mode == ProfileMode.Clone) return (false, "复制模式的虚拟屏分辨率由主屏决定");
 
-        var resolutionChanged = spec.Width != width || spec.Height != height;
+        var before = DisplayManager.Enumerate().FirstOrDefault(d => IsManagedVirtual(d) && d.ParsecSlot == slot);
+        var effective = ResolveResolution(profile, spec, before?.GdiName);
         var streaming = IsSpecStreaming(spec);
-        var autoMatchDisabled = resolutionChanged && profile.AutoMatchClientResolution;
+        var autoMatchDisabled = ShouldDisableAutoMatch(profile, spec, width, height, effective);
         spec.Width = width;
         spec.Height = height;
         spec.RefreshRate = hz;
@@ -1233,7 +1373,7 @@ public sealed class ProfileEngine
         var result = await ApplyAsync(profile, automatic: true).ConfigureAwait(false);
         if (!result.Success) return (false, result.Summary);
 
-        var after = DisplayManager.Enumerate().FirstOrDefault(d => d.IsParsec && d.ParsecSlot == slot);
+        var after = DisplayManager.Enumerate().FirstOrDefault(d => IsManagedVirtual(d) && d.ParsecSlot == slot);
         var targetHz = TargetHz(profile, spec, after);
         var note = autoMatchDisabled ? "；已关闭“跟随客户端分辨率”以固定该分辨率" : string.Empty;
         if (after is { IsReady: true } && after.Width == width && after.Height == height &&
@@ -1277,7 +1417,7 @@ public sealed class ProfileEngine
         }
         parsec = parsec.Where(p => p.IsReady).ToList();
         var items = new List<LayoutItem>();
-        var physicalActive = all.Where(d => d.Active && !d.IsParsec).ToList();
+        var physicalActive = all.Where(d => d.Active && !d.IsVirtual).ToList();
         // physical displays: the arrangement the user last made (state) when every remembered display is present,
         // otherwise whatever Windows currently has
         var remembered = physicalActive.Count > 0 && physicalActive.All(d => _state.PhysicalLayout.ContainsKey(d.SunshineDeviceId))
@@ -1370,7 +1510,7 @@ public sealed class ProfileEngine
         var check = DisplayManager.Enumerate();
         var wrong = specs.Where(spec =>
         {
-            var d = check.FirstOrDefault(p => p.IsParsec && p.ParsecSlot == spec.Slot);
+            var d = check.FirstOrDefault(p => IsManagedVirtual(p) && p.ParsecSlot == spec.Slot);
             var (rw, rh) = ResolveResolution(profile, spec, d?.GdiName);
             var hz = ResolveHz(profile, spec, d?.GdiName, rw, rh);
             return d == null || !d.Active || d.Width != rw || d.Height != rh || Math.Abs(d.RefreshRate - hz) > 1;
@@ -1436,7 +1576,7 @@ public sealed class ProfileEngine
         if (code != 0)
         {
             Step(result, $"⚠ SetDisplayConfig(仅虚拟屏) 返回 {code}，改用逐个断开物理屏");
-            var items = all.Where(d => d.Active && !d.IsParsec).Select(d => new LayoutItem(d) { Attached = false }).ToList();
+            var items = all.Where(d => d.Active && !d.IsVirtual).Select(d => new LayoutItem(d) { Attached = false }).ToList();
             items.Add(new LayoutItem(parsec) { Attached = true, Primary = true, Width = mode.Width, Height = mode.Height, RefreshRate = mode.RefreshRate, Orientation = 0, X = 0, Y = 0 });
             var r = DisplayManager.ApplyLayout(items);
             Step(result, (r.Success ? "✓ " : "✗ ") + r);
@@ -1447,8 +1587,8 @@ public sealed class ProfileEngine
             Step(result, "✓ 已切换为仅虚拟屏拓扑");
         }
 
-        var after = DisplayManager.WaitFor(l => l.Where(d => d.Active).All(d => d.IsParsec) && l.Any(d => d.Active && d.IsParsec), TimeSpan.FromSeconds(12));
-        var v = after.FirstOrDefault(d => d.IsParsec && d.Active);
+        var after = DisplayManager.WaitFor(l => l.Where(d => d.Active).All(IsManagedVirtual) && l.Any(d => d.Active && IsManagedVirtual(d)), TimeSpan.FromSeconds(12));
+        var v = after.FirstOrDefault(d => IsManagedVirtual(d) && d.Active);
         if (v == null)
         {
             Step(result, "✗ 虚拟屏没有成为唯一激活显示器，恢复扩展拓扑");

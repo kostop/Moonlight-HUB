@@ -61,9 +61,9 @@ public static class SharedDisplayLayout
         var profile = hub.ActiveProfile;
         var speeds = hub.PointerSpeed.Screens;
         var remembered = ReadCachedDocument();
-        return DisplayManager.Enumerate().Where(d => d.IsReady || d.IsParsec).Select(d =>
+        return DisplayManager.Enumerate().Where(d => d.IsReady || d.IsVirtual).Select(d =>
         {
-            var spec = d.IsParsec ? profile?.VirtualDisplays.FirstOrDefault(v => v.Slot == d.ParsecSlot) : null;
+            var spec = d.IsVirtual ? profile?.VirtualDisplays.FirstOrDefault(v => v.Slot == d.ParsecSlot) : null;
             var size = d.IsReady ? (d.Width, d.Height) : spec != null ? hub.Engine.TargetResolution(profile!, spec, d) : (0, 0);
             var requested = spec != null ? hub.Engine.TargetResolution(profile!, spec, d) : size;
             var id = string.IsNullOrWhiteSpace(d.SunshineDeviceId) ? d.Key : d.SunshineDeviceId;
@@ -74,10 +74,10 @@ public static class SharedDisplayLayout
             var x = d.IsReady ? d.PositionX : spec?.X ?? 0;
             var y = d.IsReady ? d.PositionY : spec?.Y ?? 0;
             var maximum = 500;
-            if (d.IsParsec && d.IsReady) { try { maximum = DisplayDpiScale.Read(d).Maximum; } catch { maximum = dpi; } }
+            if (d.IsVirtual && d.IsReady) { try { maximum = DisplayDpiScale.Read(d).Maximum; } catch { maximum = dpi; } }
             return new SharedMonitor(owner, id, d.Label, x, y, x, y, size.Item1, size.Item2, d.Primary,
-                d.IsParsec, d.Active, dpi, spec?.ContentScalePercent ?? 100,
-                false, d.IsParsec ? d.ParsecSlot : -1,
+                d.IsVirtual, d.Active, dpi, spec?.ContentScalePercent ?? 100,
+                false, d.IsVirtual ? d.ParsecSlot : -1,
                 d.IsReady && spec != null && profile?.Mode is ProfileMode.Extend or ProfileMode.VirtualOnly, requested.Item1, requested.Item2,
                 0) { MaximumScalePercent = maximum };
         }).Where(m => m.Width > 0 && m.Height > 0).ToList();
@@ -292,6 +292,18 @@ public static class SharedDisplayLayout
         return false;
     }
 
+    /// <summary>
+    /// 判断是否应把对端上报的显示器列表合并进共享拓扑：
+    /// 当对端处于锁屏或显示器 DPMS 休眠时，接口可能只返回 0 块活跃屏（例如仅剩未激活的虚拟屏）；
+    /// 此时保留上一次已知的活跃屏，防止 KVM 路由把鼠标挡在本机边缘而无法跨过去唤醒/解锁对端。
+    /// </summary>
+    internal static bool ShouldMergePeerMonitors(IReadOnlyList<SharedMonitor>? incoming, IReadOnlyList<SharedMonitor> existingForOwner)
+    {
+        if (incoming == null || incoming.Count == 0) return false;
+        if (!incoming.Any(m => m.Active) && existingForOwner.Any(m => m.Active)) return false;
+        return true;
+    }
+
     /// <param name="hub">当前作为 Deskflow 服务端的 Hub。</param>
     public static async Task<SharedDisplayDocument> SnapshotAsync(Hub hub)
     {
@@ -306,10 +318,14 @@ public static class SharedDisplayLayout
             var changed = Merge(_current, local, 0, 0);
             if (peer?.Monitors is { Count: > 0 } other)
             {
-                var placement = hub.Deskflow.Layout is { } legacy
-                    ? DeskflowPeer.MapPeers(legacy, local.Where(m => m.Active).Select(m => new LocalRect(m.Id, m.NativeX, m.NativeY, m.Width, m.Height, m.Primary)).ToList()).FirstOrDefault(p => p.Name == peer.Screen)
-                    : null;
-                changed |= Merge(_current, other, placement?.X ?? local.Max(m => m.X + m.Width), placement?.Y ?? 0);
+                var existingPeer = _current.Monitors.Where(m => SameOwner(m.Owner, other[0].Owner)).ToList();
+                if (ShouldMergePeerMonitors(other, existingPeer))
+                {
+                    var placement = hub.Deskflow.Layout is { } legacy
+                        ? DeskflowPeer.MapPeers(legacy, local.Where(m => m.Active).Select(m => new LocalRect(m.Id, m.NativeX, m.NativeY, m.Width, m.Height, m.Primary)).ToList()).FirstOrDefault(p => p.Name == peer.Screen)
+                        : null;
+                    changed |= Merge(_current, other, placement?.X ?? local.Max(m => m.X + m.Width), placement?.Y ?? 0);
+                }
             }
             var notify = changed || _current.Revision == 0;
             if (notify) { _current.Revision = DateTime.UtcNow.Ticks; Save(_current); }
@@ -541,7 +557,7 @@ public static class SharedDisplayLayout
             }
             else
             {
-                var spec = hub.ActiveProfile?.VirtualDisplays.FirstOrDefault(v => display.IsParsec && v.Slot == display.ParsecSlot)
+                var spec = hub.ActiveProfile?.VirtualDisplays.FirstOrDefault(v => display.IsVirtual && v.Slot == display.ParsecSlot)
                     ?? throw new InvalidOperationException("该显示器当前不可调整");
                 inactive.Add((spec, pos.X, pos.Y));
             }

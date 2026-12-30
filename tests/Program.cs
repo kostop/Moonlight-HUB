@@ -56,6 +56,9 @@ internal static class Program
         TrustAndHandshakeTests.AddTo(tests);
         NativeKvmTests.AddTo(tests);
         VirtualDisplayManagerTests.AddTo(tests);
+        PerMonitorShowDesktopTests.AddTo(tests);
+        UsbTabletNetworkGuardianTests.AddTo(tests);
+        StandbyPrompterTests.AddTo(tests);
 
         var failed = 0;
         foreach (var (name, run) in tests)

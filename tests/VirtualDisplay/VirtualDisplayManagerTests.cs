@@ -8,13 +8,14 @@ internal static class VirtualDisplayManagerTests
         VirtualDisplayBackendKind kind,
         string name,
         VirtualDisplayBackendHealth health,
-        bool canInstall = false) : IVirtualDisplayBackend
+        bool canInstall = false,
+        bool needsReboot = false) : IVirtualDisplayBackend
     {
         public VirtualDisplayBackendKind Kind => kind;
         public string DisplayName => name;
         public bool RequiresKeepAlive => kind == VirtualDisplayBackendKind.ParsecLegacy;
         public VirtualDisplayBackendSnapshot Probe() =>
-            new(kind, name, health, $"{name}:{health}", CanInstall: canInstall, CanRepair: health == VirtualDisplayBackendHealth.Disabled);
+            new(kind, name, health, $"{name}:{health}", CanInstall: canInstall, CanRepair: !needsReboot && health == VirtualDisplayBackendHealth.Disabled, NeedsReboot: needsReboot);
         public bool EnsureOpen() => health is VirtualDisplayBackendHealth.Ready or VirtualDisplayBackendHealth.Available;
         public int AddDisplay() => 0;
         public bool RemoveDisplay(int index) => true;
@@ -27,7 +28,10 @@ internal static class VirtualDisplayManagerTests
     /// <param name="tests">全局测试列表。</param>
     internal static void AddTo(List<(string Name, Action Run)> tests)
     {
-        tests.Add(("自动模式优先选择免保活的开源 IddCx 虚拟屏驱动而非 Parsec", AutoPrefersOpenIddOverParsec));
+        tests.Add(("自动模式优先选择内置开源 IddCx (MttVDD v24.12.24) 而非 Parsec", AutoPrefersOpenIddOverParsec));
+        tests.Add(("开源 IddCx 不可用时自动模式回退到可用 Parsec", AutoFallsBackToParsecWhenOpenIddUnavailable));
+        tests.Add(("Parsec 待重启时 CurrentSummary 返回温和待重启提示且禁用修复按钮", PendingRebootSummaryDisablesRepair));
+        tests.Add(("默认设置关闭自动降级为物理主屏，保持 extend-1 副屏默认配置", DefaultSettingsKeepExtendWithoutPhysicalFallback));
         tests.Add(("删除或禁用 Parsec 且无其他虚拟屏驱动时优雅降级为物理屏直出且不抛异常", GracefullyFallsBackWhenParsecDisabledOrMissing));
         tests.Add(("手动选择仅物理直出模式时不激活任何虚拟屏后端", PhysicalOnlyIgnoresAllVirtualBackends));
         tests.Add(("DisplayInfo.IsVirtual 同时识别开源 IddCx 与兼容 Parsec 虚拟屏", DetectsGenericVirtualMonitors));
@@ -44,8 +48,43 @@ internal static class VirtualDisplayManagerTests
             new StubBackend(VirtualDisplayBackendKind.ParsecLegacy, "Parsec VDD（兼容后端）", VirtualDisplayBackendHealth.Ready)
         ]);
         var active = mgr.SelectActiveBackend();
-        Program.Assert(active?.Kind == VirtualDisplayBackendKind.OpenIdd, "开源 IddCx 可用时应优先于 Parsec");
+        Program.Assert(active?.Kind == VirtualDisplayBackendKind.OpenIdd, "自动模式应优先选择内置开源 IddCx");
         Program.Assert(mgr.HasUsableVirtualDriver, "应判定存在可用虚拟屏驱动");
+    }
+
+    private static void AutoFallsBackToParsecWhenOpenIddUnavailable()
+    {
+        var settings = new HubSettings { VirtualDisplayBackend = VirtualDisplayBackendKind.Auto };
+        var mgr = new VirtualDisplayManager(settings,
+        [
+            new StubBackend(VirtualDisplayBackendKind.OpenIdd, "Virtual Display Driver (IddCx)", VirtualDisplayBackendHealth.Missing),
+            new StubBackend(VirtualDisplayBackendKind.ParsecLegacy, "Parsec VDD（兼容后端）", VirtualDisplayBackendHealth.Ready)
+        ]);
+        var active = mgr.SelectActiveBackend();
+        Program.Assert(active?.Kind == VirtualDisplayBackendKind.ParsecLegacy, "开源 IddCx 不可用时应回退到 Parsec");
+    }
+
+    private static void PendingRebootSummaryDisablesRepair()
+    {
+        var settings = new HubSettings { VirtualDisplayBackend = VirtualDisplayBackendKind.ParsecLegacy };
+        var mgr = new VirtualDisplayManager(settings,
+        [
+            new StubBackend(VirtualDisplayBackendKind.OpenIdd, "开源 IddCx", VirtualDisplayBackendHealth.Missing),
+            new StubBackend(VirtualDisplayBackendKind.ParsecLegacy, "Parsec VDD（兼容后端）", VirtualDisplayBackendHealth.Problem, needsReboot: true)
+        ]);
+        var summary = mgr.CurrentSummary();
+        Program.Assert(summary.NeedsReboot && !summary.CanRepair && !summary.CanInstall,
+            "待重启状态必须标记 NeedsReboot 并禁用修复/安装按钮");
+        Program.Assert(summary.Summary == ParsecVdd.PendingRebootMessage,
+            $"摘要文案应温和提示重启恢复，实际：{summary.Summary}");
+    }
+
+    private static void DefaultSettingsKeepExtendWithoutPhysicalFallback()
+    {
+        var defaults = HubSettings.CreateDefault();
+        Program.Assert(!defaults.AutoFallbackToPhysical, "默认不得自动降级到物理主屏");
+        Program.Assert(defaults.ActiveProfileId == "extend-1", "默认方案应为 extend-1");
+        Program.Assert(defaults.AutoUsbTabletStream, "默认应启用 USB 自动无感切换");
     }
 
     private static void GracefullyFallsBackWhenParsecDisabledOrMissing()
@@ -77,11 +116,14 @@ internal static class VirtualDisplayManagerTests
 
     private static void DetectsGenericVirtualMonitors()
     {
+        var mtt1337 = new DisplayInfo { DevicePath = @"\\?\DISPLAY#MTT1337#1&f868fb5&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}" };
         var mtt = new DisplayInfo { DevicePath = @"\\?\DISPLAY#MTTVDD0#5&123#UID1#", FriendlyName = "Virtual Display" };
         var sudo = new DisplayInfo { DevicePath = @"\\?\DISPLAY#SUDVDA0#5&456#UID0#" };
         var parsec = new DisplayInfo { DevicePath = @"\\?\DISPLAY#PSCCDD0#1&234#UID256#" };
         var phys = new DisplayInfo { DevicePath = @"\\?\DISPLAY#DELA123#4&567#UID0#", FriendlyName = "Dell U2723QE" };
 
+        Program.Assert(mtt1337.IsOpenIddVirtual && mtt1337.IsVirtual && !mtt1337.IsParsec, "MTT1337 (v24.12.24) 必须识别为开源 IddCx 虚拟屏");
+        Program.Assert(new LayoutItem(mtt1337).RequireParsec, "MTT1337 布局项必须启用虚拟屏安全校验");
         Program.Assert(mtt.IsOpenIddVirtual && mtt.IsVirtual && !mtt.IsParsec, "MTTVDD 必须识别为开源 IddCx 虚拟屏");
         Program.Assert(sudo.IsOpenIddVirtual && sudo.IsVirtual && !sudo.IsParsec, "SudoVDA 必须识别为开源 IddCx 虚拟屏");
         Program.Assert(parsec.IsParsec && parsec.IsVirtual && !parsec.IsOpenIddVirtual, "Parsec 必须同时兼容 IsParsec 与 IsVirtual");
@@ -96,10 +138,11 @@ internal static class VirtualDisplayManagerTests
         try
         {
             File.WriteAllText(xmlPath, "<vdd_settings><monitors><count>1</count></monitors></vdd_settings>");
+            Program.Assert(IddVirtualDisplayBackend.ReadMonitorCount(xmlPath) == 1, "读取初始 count 应为 1");
             Program.Assert(IddVirtualDisplayBackend.AdjustMonitorCount(xmlPath, +1) == 2, "加一块屏应变为 2");
             Program.Assert(IddVirtualDisplayBackend.AdjustMonitorCount(xmlPath, -1) == 1, "减一块屏应变为 1");
             IddVirtualDisplayBackend.SetMonitorCount(xmlPath, 20);
-            Program.Assert(File.ReadAllText(xmlPath).Contains("<count>8</count>"), "上限应裁剪到 8");
+            Program.Assert(IddVirtualDisplayBackend.ReadMonitorCount(xmlPath) == 8, "上限应裁剪到 8");
         }
         finally
         {

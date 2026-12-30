@@ -52,6 +52,8 @@ public partial class SettingsView : UserControl, IRefreshable
             WatchdogEnabled.IsChecked = S.WatchdogEnabled;
             ConfirmStandby.IsChecked = S.ConfirmStandbyOnDisconnect;
             HighPriority.IsChecked = S.HighProcessPriority;
+            PerMonitorShowDesktop.IsChecked = S.PerMonitorShowDesktop;
+            AutoUsbTabletStream.IsChecked = S.AutoUsbTabletStream;
             AutoCreds.IsChecked = S.AutoManageCredentials;
             AutoPairPrompt.IsChecked = S.AutoPairingPrompt;
             UseEmbedded.IsChecked = S.UseEmbeddedSunshine;
@@ -108,6 +110,26 @@ public partial class SettingsView : UserControl, IRefreshable
                 }
             });
         }
+    }
+
+    private void PerMonitorShowDesktop_Changed(object? sender, RoutedEventArgs e)
+    {
+        if (!_loaded || !OperatingSystem.IsWindows()) return;
+        var enabled = PerMonitorShowDesktop.IsChecked == true;
+        if (S.PerMonitorShowDesktop == enabled) return;
+        S.PerMonitorShowDesktop = enabled;
+        S.Save();
+        Hub.ApplyPerMonitorShowDesktopSetting();
+    }
+
+    private void AutoUsbTabletStream_Changed(object? sender, RoutedEventArgs e)
+    {
+        if (!_loaded || !OperatingSystem.IsWindows()) return;
+        var enabled = AutoUsbTabletStream.IsChecked == true;
+        if (S.AutoUsbTabletStream == enabled) return;
+        S.AutoUsbTabletStream = enabled;
+        S.Save();
+        Hub.ApplyAutoUsbTabletSetting();
     }
 
     private void AutoStart_Changed(object? sender, RoutedEventArgs e)
@@ -269,8 +291,12 @@ public partial class SettingsView : UserControl, IRefreshable
         S.ParsecVDisplayExe = (ParsecExe.Text ?? string.Empty).Trim();
         S.AutoApplyOnStart = AutoApply.IsChecked == true;
         S.WatchdogEnabled = WatchdogEnabled.IsChecked == true;
-        S.ConfirmStandbyOnDisconnect = ConfirmStandby.IsChecked == true;
+        S.ConfirmStandbyOnDisconnect = false;
         S.HighProcessPriority = HighPriority.IsChecked == true;
+        S.PerMonitorShowDesktop = PerMonitorShowDesktop.IsChecked == true;
+        Hub.ApplyPerMonitorShowDesktopSetting();
+        S.AutoUsbTabletStream = AutoUsbTabletStream.IsChecked == true;
+        Hub.ApplyAutoUsbTabletSetting();
         S.AutoManageCredentials = AutoCreds.IsChecked == true;
         S.AutoPairingPrompt = AutoPairPrompt.IsChecked == true;
         var elevationChanged = S.RunElevated != (RunElevated.IsChecked == true);

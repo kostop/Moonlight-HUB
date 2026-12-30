@@ -45,7 +45,7 @@ public static class DisplayDpiScale
     /// <param name="percent">真实 DPI 百分比；不将请求静默夹到系统推荐上限。</param>
     public static (bool Ok, string Message) TrySet(DisplayInfo display, int percent)
     {
-        if (!display.IsParsec || !display.IsReady) return (false, "需要已激活的独立虚拟屏");
+        if (!display.IsVirtual || !display.IsReady) return (false, "需要已激活的独立虚拟屏");
         var index = Array.IndexOf(Percentages, percent);
         if (index < 0) return (false, "请使用 Windows 支持的 DPI 比例");
         var before = Read(display);

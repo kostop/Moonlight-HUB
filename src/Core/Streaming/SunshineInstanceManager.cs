@@ -648,7 +648,7 @@ public sealed class SunshineInstanceManager
         try
         {
             if (!File.Exists(rt.LogPath)) return null;
-            var text = ReadTail(rt.LogPath, 96 * 1024);
+            var text = ReadFilteredTail(rt.LogPath);
             const string marker = "Client requested mode [";
             var idx = text.LastIndexOf(marker, StringComparison.Ordinal);
             if (idx < 0) return null;
@@ -664,14 +664,14 @@ public sealed class SunshineInstanceManager
         }
     }
 
-    /// <summary>读取 Sunshine 日志中最后一次客户端连接/断开事件；null 表示日志里还没有相关记录。</summary>
+    /// <summary>读取 Sunshine 日志中最后一次客户端连接/断开事件；过滤 WSASendMsg 刷屏噪音，null 表示日志里还没有相关记录。</summary>
     /// <param name="spec">需要检查的 Sunshine 实例。</param>
     public bool? LoggedClientConnected(InstanceSpec spec)
     {
         try
         {
             var rt = Get(spec);
-            return File.Exists(rt.LogPath) ? ParseLastClientConnection(ReadTail(rt.LogPath, 128 * 1024)) : null;
+            return File.Exists(rt.LogPath) ? ParseLastClientConnection(ReadFilteredTail(rt.LogPath)) : null;
         }
         catch
         {
@@ -734,7 +734,7 @@ public sealed class SunshineInstanceManager
         try
         {
             if (!File.Exists(rt.LogPath)) return string.Empty;
-            var text = ReadTail(rt.LogPath, Math.Max(64 * 1024, lines * 512));
+            var text = ReadFilteredTail(rt.LogPath, maxLines: Math.Max(lines, 1200));
             var all = text.Split('\n');
             return string.Join("\n", all.Skip(Math.Max(0, all.Length - lines)));
         }
@@ -744,14 +744,29 @@ public sealed class SunshineInstanceManager
         }
     }
 
-    /// <summary>Reads at most the last <paramref name="maxBytes"/> of a (possibly large, shared) log file.</summary>
-    private static string ReadTail(string path, int maxBytes)
+    /// <summary>
+    /// 读取日志尾部并过滤高频刷屏警告（如 WSASendMsg() failed: 10022），
+    /// 避免 2 万条噪音行把 active sessions / CLIENT CONNECTED / 分辨率等关键状态挤出窗口。
+    /// </summary>
+    /// <param name="path">日志文件路径。</param>
+    /// <param name="maxScanBytes">最多向前扫描的字节数（默认 8 MB）。</param>
+    /// <param name="maxLines">最多保留的有效行数（默认 2048 行）。</param>
+    internal static string ReadFilteredTail(string path, int maxScanBytes = 8 * 1024 * 1024, int maxLines = 2048)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        var start = Math.Max(0, fs.Length - maxBytes);
+        var start = Math.Max(0, fs.Length - maxScanBytes);
         fs.Seek(start, SeekOrigin.Begin);
         using var reader = new StreamReader(fs, Encoding.UTF8);
-        return reader.ReadToEnd();
+        if (start > 0) reader.ReadLine(); // 丢弃从文件中间切开的半行
+        var ring = new Queue<string>(Math.Min(maxLines, 2048));
+        string? line;
+        while ((line = reader.ReadLine()) != null)
+        {
+            if (line.Contains("WSASendMsg() failed", StringComparison.Ordinal)) continue;
+            if (ring.Count >= maxLines) ring.Dequeue();
+            ring.Enqueue(line);
+        }
+        return string.Join('\n', ring);
     }
 
     /// <summary>Resolution of the display the most recent capture initialised on ("Desktop resolution [2000x1200]").</summary>
@@ -761,7 +776,7 @@ public sealed class SunshineInstanceManager
         try
         {
             if (!File.Exists(rt.LogPath)) return null;
-            var text = ReadTail(rt.LogPath, 96 * 1024);
+            var text = ReadFilteredTail(rt.LogPath);
             const string marker = "Desktop resolution [";
             var idx = text.LastIndexOf(marker, StringComparison.Ordinal);
             if (idx < 0) return null;
@@ -783,7 +798,7 @@ public sealed class SunshineInstanceManager
         try
         {
             if (!File.Exists(rt.LogPath)) return null;
-            var text = ReadTail(rt.LogPath, 96 * 1024);
+            var text = ReadFilteredTail(rt.LogPath);
             const string marker = "Requested frame rate [";
             var idx = text.LastIndexOf(marker, StringComparison.Ordinal);
             if (idx < 0) return null;

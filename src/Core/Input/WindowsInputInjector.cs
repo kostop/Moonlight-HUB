@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
@@ -51,8 +52,46 @@ internal sealed class WindowsInputInjector : IWindowsInputSink
     private readonly byte[] _desktopNameBuf = new byte[256];
     private long _lastDesktopCheckTick;
     private long _lastInputTick;
+    private readonly INPUT[] _moveAndBtnBuf = new INPUT[2];
+
+    private readonly object _deskStatsGate = new();
+    private long _deskCheckCount;
+    private long _deskCheckIdleCount;
+    private long _deskCheckTotalTicks;
+    private long _deskCheckMaxTicks;
+    private long _deskCheckOver1Ms;
+    private long _lastSlowDeskLogTick;
+    private int _suppressedSlowDeskLogs;
+    private long _lastDeskErrorLogTick;
+    private string? _helperLogDir;
+    private const uint ES_DISPLAY_REQUIRED = 0x00000002;
+
+    internal readonly record struct DesktopCheckStats(long Count, long IdleCount, double AvgMs, double MaxMs, long Over1Ms);
 
     public bool SupportsSecureDesktop => _switchInputDesktop;
+
+    /// <summary>设置可选日志目录（供 SYSTEM 注入助手直接记录 EnsureActiveInputDesktop 耗时采样）。</summary>
+    internal void SetHelperLogDir(string? logDir) => _helperLogDir = string.IsNullOrWhiteSpace(logDir) ? null : logDir;
+
+    internal DesktopCheckStats ConsumeDesktopCheckStats()
+    {
+        lock (_deskStatsGate)
+        {
+            var count = _deskCheckCount;
+            var idle = _deskCheckIdleCount;
+            var total = _deskCheckTotalTicks;
+            var max = _deskCheckMaxTicks;
+            var over1 = _deskCheckOver1Ms;
+            _deskCheckCount = 0;
+            _deskCheckIdleCount = 0;
+            _deskCheckTotalTicks = 0;
+            _deskCheckMaxTicks = 0;
+            _deskCheckOver1Ms = 0;
+            if (count == 0) return default;
+            var toMs = 1000.0 / Stopwatch.Frequency;
+            return new(count, idle, (total / (double)count) * toMs, max * toMs, over1);
+        }
+    }
 
     public WindowsInputInjector(bool switchInputDesktop = false)
     {
@@ -65,16 +104,23 @@ internal sealed class WindowsInputInjector : IWindowsInputSink
     {
         if (!_switchInputDesktop) return false;
         var now = Environment.TickCount64;
-        // 连续高速鼠标注入期间降低至 1000ms 复查一次（减少 Win32k 全局桌面锁竞争）；
-        // 停顿 >500ms 后首帧或 SendInput 返回 0 时立即强制切换，锁屏/UAC 依然 0ms 生效。
-        var idleResumed = _lastInputTick > 0 && now - _lastInputTick > 500;
-        if (!force && !idleResumed && _currentDesktop != IntPtr.Zero && now - _lastDesktopCheckTick < 1000)
+        // 1000ms 节流复查，避免停顿恢复首帧因 OpenInputDesktop 产生 ~1.8ms 抖动；
+        // 若节流窗内切到锁屏/UAC 桌面，SendInput 返回 0 时会立即以 force: true 重试切换（0ms 生效）。
+        if (!force && _currentDesktop != IntPtr.Zero && now - _lastDesktopCheckTick < 1000)
             return true;
         _lastDesktopCheckTick = now;
+        var swStart = Stopwatch.GetTimestamp();
 
         var desk = OpenInputDesktop(0, false, DESKTOP_ALL_SWITCH);
         if (desk == IntPtr.Zero) desk = OpenInputDesktop(0, false, MAXIMUM_ALLOWED);
-        if (desk == IntPtr.Zero) return false;
+        if (desk == IntPtr.Zero)
+        {
+            var err = Marshal.GetLastWin32Error();
+            LogDesktopFailureThrottled($"OpenInputDesktop 失败 (Win32={err}, force={force}, cur={_currentDesktopName})");
+            RecordDesktopCheck(Stopwatch.GetTimestamp() - swStart, idleResumed: false, force, switched: false);
+            return false;
+        }
+        var switched = false;
         try
         {
             var name = QueryDesktopName(desk);
@@ -85,18 +131,82 @@ internal sealed class WindowsInputInjector : IWindowsInputSink
             }
             if (SetThreadDesktop(desk))
             {
+                var prevName = _currentDesktopName;
                 if (_currentDesktop != IntPtr.Zero) CloseDesktop(_currentDesktop);
                 _currentDesktop = desk;
                 _currentDesktopName = name;
                 _cachedBoundsTick = 0; // 切换桌面后立即刷新虚拟屏幕边界
                 desk = IntPtr.Zero;
+                switched = true;
+                if (!string.IsNullOrEmpty(prevName) && !string.Equals(prevName, name, StringComparison.OrdinalIgnoreCase))
+                    AppendHelperOrHubLog($"活动输入桌面切换: {prevName} → {name}");
                 return true;
             }
+            var setErr = Marshal.GetLastWin32Error();
+            LogDesktopFailureThrottled($"SetThreadDesktop({name}) 失败 (Win32={setErr}, cur={_currentDesktopName})");
             return false;
         }
         finally
         {
             if (desk != IntPtr.Zero) CloseDesktop(desk);
+            RecordDesktopCheck(Stopwatch.GetTimestamp() - swStart, idleResumed: false, force, switched);
+        }
+    }
+
+    private void RecordDesktopCheck(long elapsedTicks, bool idleResumed, bool force, bool switched)
+    {
+        var elapsedMs = elapsedTicks * 1000.0 / Stopwatch.Frequency;
+        var over1Ms = elapsedMs >= 1.0;
+        var shouldLog = false;
+        var suppressed = 0;
+        lock (_deskStatsGate)
+        {
+            _deskCheckCount++;
+            if (idleResumed) _deskCheckIdleCount++;
+            _deskCheckTotalTicks += elapsedTicks;
+            if (elapsedTicks > _deskCheckMaxTicks) _deskCheckMaxTicks = elapsedTicks;
+            if (over1Ms)
+            {
+                _deskCheckOver1Ms++;
+                var now = Environment.TickCount64;
+                if (now - _lastSlowDeskLogTick >= 1000)
+                {
+                    _lastSlowDeskLogTick = now;
+                    suppressed = _suppressedSlowDeskLogs;
+                    _suppressedSlowDeskLogs = 0;
+                    shouldLog = true;
+                }
+                else
+                {
+                    _suppressedSlowDeskLogs++;
+                }
+            }
+        }
+        if (shouldLog)
+        {
+            var msg = $"原生键鼠桌面检查耗时: {elapsedMs:0.00}ms (idleResumed={idleResumed}, force={force}, switched={switched}"
+                      + (suppressed > 0 ? $", 期间省略={suppressed}" : string.Empty) + ")";
+            AppendHelperOrHubLog(msg);
+        }
+    }
+
+    internal void AppendHelperOrHubLog(string message)
+    {
+        if (_helperLogDir != null)
+        {
+            try
+            {
+                var file = Path.Combine(_helperLogDir, $"hub-{DateTime.Now:yyyyMMdd}.log");
+                var line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [Info] [{Environment.ProcessId}] [KvmHelper] {message}{Environment.NewLine}";
+                using var fs = new FileStream(file, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                var bytes = Encoding.UTF8.GetBytes(line);
+                fs.Write(bytes, 0, bytes.Length);
+            }
+            catch { }
+        }
+        else
+        {
+            Log.Info(message);
         }
     }
 
@@ -109,6 +219,18 @@ internal sealed class WindowsInputInjector : IWindowsInputSink
             // 若在节流窗口内刚切到锁屏/UAC 桌面，立即强制切换桌面后重试一次
             EnsureActiveInputDesktop(force: true);
             SendInput(1, in input, InputSize);
+        }
+        _lastInputTick = Environment.TickCount64;
+    }
+
+    private void SendInputBatch(INPUT[] inputs)
+    {
+        if (_switchInputDesktop) EnsureActiveInputDesktop();
+        var sent = SendInput((uint)inputs.Length, inputs, InputSize);
+        if (sent == 0 && _switchInputDesktop)
+        {
+            EnsureActiveInputDesktop(force: true);
+            SendInput((uint)inputs.Length, inputs, InputSize);
         }
         _lastInputTick = Environment.TickCount64;
     }
@@ -137,10 +259,37 @@ internal sealed class WindowsInputInjector : IWindowsInputSink
         return _cachedBounds;
     }
 
+    private void LogDesktopFailureThrottled(string message)
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastDeskErrorLogTick < 5000) return;
+        _lastDeskErrorLogTick = now;
+        AppendHelperOrHubLog(message);
+    }
+
+    /// <summary>跨屏进入本机时调用：强制切到当前活动桌面（支持 Winlogon 锁屏）、唤醒休眠显示器并定位光标。</summary>
+    public void OnScreenEnter(int x, int y)
+    {
+        if (_switchInputDesktop) EnsureActiveInputDesktop(force: true);
+        // 唤醒可能处于息屏/锁屏休眠状态的显示器，并通过 1px 相对位移激活锁屏光标显示
+        try { SetThreadExecutionState(ES_DISPLAY_REQUIRED); } catch { }
+        var wakeMove = new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new InputUnion
+            {
+                mi = new MOUSEINPUT { dx = 1, dy = 0, dwFlags = MOUSEEVENTF_MOVE, dwExtraInfo = WindowsInputHook.InjectedTag }
+            }
+        };
+        SendSingleInput(in wakeMove);
+        MoveMouseAbsolute(x, y);
+    }
+
     /// <param name="x">目标虚拟桌面物理像素 X。</param>
     /// <param name="y">目标虚拟桌面物理像素 Y。</param>
     public void MoveMouseAbsolute(int x, int y)
     {
+        if (_switchInputDesktop) EnsureActiveInputDesktop();
         var bounds = GetCachedVirtualScreen();
         var nx = bounds.Width <= 1 ? 0 : (int)Math.Round((double)(x - bounds.Left) * 65535.0 / (bounds.Width - 1));
         var ny = bounds.Height <= 1 ? 0 : (int)Math.Round((double)(y - bounds.Top) * 65535.0 / (bounds.Height - 1));
@@ -188,6 +337,62 @@ internal sealed class WindowsInputInjector : IWindowsInputSink
             }
         };
         SendSingleInput(in input);
+    }
+
+    /// <summary>在单次 SendInput(2) 原子调用中同时完成定位与按键，避免 UDP 移动插队到定位与点击之间。</summary>
+    public void MoveAndMouseButton(int x, int y, KvmMouseButtonPacket packet)
+    {
+        lock (_gate)
+        {
+            if (packet.Down) _pressedButtons |= packet.Button;
+            else _pressedButtons &= ~packet.Button;
+        }
+        uint flags = packet.Button switch
+        {
+            KvmMouseButtons.Left => packet.Down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP,
+            KvmMouseButtons.Right => packet.Down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP,
+            KvmMouseButtons.Middle => packet.Down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP,
+            KvmMouseButtons.X1 or KvmMouseButtons.X2 => packet.Down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP,
+            _ => 0
+        };
+        if (flags == 0)
+        {
+            MoveMouseAbsolute(x, y);
+            return;
+        }
+        if (_switchInputDesktop) EnsureActiveInputDesktop();
+        var bounds = GetCachedVirtualScreen();
+        var nx = bounds.Width <= 1 ? 0 : (int)Math.Round((double)(x - bounds.Left) * 65535.0 / (bounds.Width - 1));
+        var ny = bounds.Height <= 1 ? 0 : (int)Math.Round((double)(y - bounds.Top) * 65535.0 / (bounds.Height - 1));
+        uint data = packet.Button == KvmMouseButtons.X1 ? 1u : packet.Button == KvmMouseButtons.X2 ? 2u : 0u;
+        _moveAndBtnBuf[0] = new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new InputUnion
+            {
+                mi = new MOUSEINPUT
+                {
+                    dx = Math.Clamp(nx, 0, 65535),
+                    dy = Math.Clamp(ny, 0, 65535),
+                    dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dwExtraInfo = WindowsInputHook.InjectedTag
+                }
+            }
+        };
+        _moveAndBtnBuf[1] = new INPUT
+        {
+            type = INPUT_MOUSE,
+            u = new InputUnion
+            {
+                mi = new MOUSEINPUT
+                {
+                    mouseData = data,
+                    dwFlags = flags,
+                    dwExtraInfo = WindowsInputHook.InjectedTag
+                }
+            }
+        };
+        SendInputBatch(_moveAndBtnBuf);
     }
 
     /// <param name="dx">水平滚轮增量。</param>
@@ -284,8 +489,10 @@ internal sealed class WindowsInputInjector : IWindowsInputSink
 
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, in INPUT pInputs, int cbSize);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint nInputs, [In] INPUT[] pInputs, int cbSize);
     [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetThreadDesktop(IntPtr hDesktop);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseDesktop(IntPtr hDesktop);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, byte[] pvInfo, uint nLength, out uint lpnLengthNeeded);
+    [DllImport("kernel32.dll")] private static extern uint SetThreadExecutionState(uint esFlags);
 }

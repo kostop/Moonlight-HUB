@@ -32,8 +32,158 @@ public sealed class NativeKvmEngine : IDisposable
 {
     public const int DefaultPort = 24992;
     public const int DefaultUdpMousePort = KvmUdpMouseChannel.DefaultPort;
+    internal const int HeartbeatIntervalMs = 3000;
+    internal const int SessionIdleTimeoutMs = 9000;
+    private const int HandshakeTimeoutMs = 5000;
 
-    private readonly record struct QueuedInputEvent(KvmPacketType Type, int A, int B, KvmKeyPacket Key, KvmMouseButtonPacket Button);
+    private readonly record struct QueuedInputEvent(
+        KvmPacketType Type,
+        int A,
+        int B,
+        KvmKeyPacket Key,
+        KvmMouseButtonPacket Button,
+        uint SyncUdpSeq = 0,
+        bool HasSyncSeq = false,
+        KvmScreenMetrics Metrics = default);
+
+    internal readonly record struct StaleUdpStats(long StaleCount, long DroppedCount, long JumpOver3Count, double MaxJumpPx);
+
+    /// <summary>
+    /// 跨通道防回跳过滤器与遥测统计（纯内存无 P/Invoke）：
+    /// 记录 TCP 点击/滚轮前同步携带的最新已发 UDP seq 及权威坐标；此后迟到的 seq &lt;= syncSeq UDP 位移包
+    /// 会被判定为过期帧（可由 <see cref="HubSettings.NativeKvmDropStaleUdp"/> 开关控制丢弃或仅观测）。
+    /// </summary>
+    internal sealed class KvmStaleUdpFilter
+    {
+        private readonly object _gate = new();
+        private bool _hasSync;
+        private uint _syncSeq;
+        private int _syncX;
+        private int _syncY;
+        private long _staleCount;
+        private long _droppedCount;
+        private long _jumpOver3Count;
+        private double _maxJumpPx;
+        private long _lastJumpLogTick;
+        private int _suppressedJumpLogs;
+
+        public void RecordTcpSync(uint syncUdpSeq, int x, int y)
+        {
+            lock (_gate)
+            {
+                _syncX = x;
+                _syncY = y;
+                if (syncUdpSeq == 0) return;
+                if (!_hasSync || !KvmUdpMouseChannel.IsUdpSeqAtOrBefore(syncUdpSeq, _syncSeq))
+                {
+                    _hasSync = true;
+                    _syncSeq = syncUdpSeq;
+                }
+            }
+        }
+
+        public bool EvaluateUdpMove(
+            uint udpSeq,
+            int x,
+            int y,
+            bool dropEnabled,
+            long nowTickMs,
+            out double jumpPx,
+            out uint syncSeqSnapshot,
+            out int syncXSnapshot,
+            out int syncYSnapshot,
+            out bool shouldLogImmediate,
+            out int suppressedCount)
+        {
+            jumpPx = 0;
+            syncSeqSnapshot = 0;
+            syncXSnapshot = 0;
+            syncYSnapshot = 0;
+            shouldLogImmediate = false;
+            suppressedCount = 0;
+
+            lock (_gate)
+            {
+                if (!_hasSync || _syncSeq == 0) return false;
+                if (!KvmUdpMouseChannel.IsUdpSeqAtOrBefore(udpSeq, _syncSeq)) return false;
+
+                syncSeqSnapshot = _syncSeq;
+                syncXSnapshot = _syncX;
+                syncYSnapshot = _syncY;
+                var dx = (double)x - _syncX;
+                var dy = (double)y - _syncY;
+                jumpPx = Math.Sqrt(dx * dx + dy * dy);
+                _staleCount++;
+                if (jumpPx > _maxJumpPx) _maxJumpPx = jumpPx;
+                if (jumpPx > 3.0)
+                {
+                    _jumpOver3Count++;
+                    if (nowTickMs - _lastJumpLogTick >= 1000)
+                    {
+                        _lastJumpLogTick = nowTickMs;
+                        suppressedCount = _suppressedJumpLogs;
+                        _suppressedJumpLogs = 0;
+                        shouldLogImmediate = true;
+                    }
+                    else
+                    {
+                        _suppressedJumpLogs++;
+                    }
+                }
+                if (dropEnabled)
+                {
+                    _droppedCount++;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        public StaleUdpStats GetStatsSnapshot()
+        {
+            lock (_gate) return new(_staleCount, _droppedCount, _jumpOver3Count, _maxJumpPx);
+        }
+
+        public void ResetMaxJump()
+        {
+            lock (_gate) _maxJumpPx = 0;
+        }
+    }
+
+    private sealed class ClickSyncLatencyStats
+    {
+        private readonly object _gate = new();
+        private long _count;
+        private long _totalTicks;
+        private long _maxTicks;
+
+        public void Record(long elapsedTicks)
+        {
+            if (elapsedTicks < 0) return;
+            lock (_gate)
+            {
+                _count++;
+                _totalTicks += elapsedTicks;
+                if (elapsedTicks > _maxTicks) _maxTicks = elapsedTicks;
+            }
+        }
+
+        public (long Count, double AvgMs, double MaxMs) Consume()
+        {
+            lock (_gate)
+            {
+                var c = _count;
+                var t = _totalTicks;
+                var m = _maxTicks;
+                _count = 0;
+                _totalTicks = 0;
+                _maxTicks = 0;
+                if (c == 0) return (0, 0, 0);
+                var toMs = 1000.0 / Stopwatch.Frequency;
+                return (c, (t / (double)c) * toMs, m * toMs);
+            }
+        }
+    }
 
     private readonly HubTrustStore _trust;
     private readonly Func<HubSettings> _settings;
@@ -66,8 +216,9 @@ public sealed class NativeKvmEngine : IDisposable
     private bool _udpMouseActive;
 
     private object? _hook;      // WindowsInputHook (Windows only)
-    private object? _injector;  // WindowsInputInjector (Windows only)
+    private object? _injector;  // WindowsInputInjector / WindowsSystemInputBridge (Windows only)
     private object? _clipboard; // NativeClipboardEngine (Windows only)
+    private long _lastHelperRecoveryTick;
 
     public event Action? Changed;
     /// <summary>跨屏目标变化时触发（进入对端传对端名，返回本机或断开传 null），用于驱动原生分屏鼠标速度。</summary>
@@ -232,19 +383,21 @@ public sealed class NativeKvmEngine : IDisposable
                 var peerAddr = ((IPEndPoint?)tcp.Client.RemoteEndPoint)?.Address;
                 if (peerAddr is { IsIPv4MappedToIPv6: true }) peerAddr = peerAddr.MapToIPv4();
                 var remoteIp = peerAddr?.ToString() ?? string.Empty;
-                var channel = await KvmSecureChannel.ServerHandshakeAsync(tcp.GetStream(), _trust, ct).ConfigureAwait(false);
+                using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                handshakeCts.CancelAfter(HandshakeTimeoutMs);
+                var channel = await KvmSecureChannel.ServerHandshakeAsync(tcp.GetStream(), _trust, handshakeCts.Token).ConfigureAwait(false);
                 var udp = channel.CreateUdpMouseChannel(bindPort: UdpMousePort);
                 AttachSession(channel, udp, remoteIp, isServer: true, ct);
                 Log.Info($"原生键鼠引擎: 已加密接入受控端 {channel.PeerName} ({remoteIp})，独立鼠标 UDP {UdpMousePort} 已就绪");
                 await RunSessionLoopsAsync(channel, udp, isServer: true, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 lock (_gate) _lastError = ex.Message;
                 Log.Warn("原生键鼠服务端会话结束: " + ex.Message);
                 Changed?.Invoke();
-                await Task.Delay(500, ct).ConfigureAwait(false);
+                try { await Task.Delay(500, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; }
             }
             finally
             {
@@ -264,9 +417,18 @@ public sealed class NativeKvmEngine : IDisposable
                 tcp = IPAddress.TryParse(host, out var parsedHost)
                     ? new TcpClient(parsedHost.AddressFamily)
                     : new TcpClient();
-                await tcp.ConnectAsync(host, Port, ct).ConfigureAwait(false);
+                using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    connectCts.CancelAfter(HandshakeTimeoutMs);
+                    await tcp.ConnectAsync(host, Port, connectCts.Token).ConfigureAwait(false);
+                }
                 KvmSecureChannel.TryApplyLowLatencySocketOptions(tcp.Client, isTcp: true);
-                var channel = await KvmSecureChannel.ClientHandshakeAsync(tcp.GetStream(), _trust, ct).ConfigureAwait(false);
+                KvmSecureChannel channel;
+                using (var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    handshakeCts.CancelAfter(HandshakeTimeoutMs);
+                    channel = await KvmSecureChannel.ClientHandshakeAsync(tcp.GetStream(), _trust, handshakeCts.Token).ConfigureAwait(false);
+                }
                 var remoteIp = ((IPEndPoint?)tcp.Client.RemoteEndPoint)?.Address ?? IPAddress.Parse(host);
                 if (remoteIp.IsIPv4MappedToIPv6) remoteIp = remoteIp.MapToIPv4();
                 var udp = channel.CreateUdpMouseChannel(bindPort: 0, remoteEndPoint: new IPEndPoint(remoteIp, UdpMousePort));
@@ -278,11 +440,11 @@ public sealed class NativeKvmEngine : IDisposable
                 if (OperatingSystem.IsWindows())
                 {
                     var metrics = WindowsInputInjector.QueryVirtualScreen();
-                    EnqueueReliable(new(KvmPacketType.ScreenMetrics, metrics.Left, metrics.Top, default, default));
+                    EnqueueReliable(new(KvmPacketType.ScreenMetrics, 0, 0, default, default, Metrics: metrics));
                 }
                 await RunSessionLoopsAsync(channel, udp, isServer: false, ct).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { break; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
                 lock (_gate) _lastError = ex.Message;
@@ -299,10 +461,31 @@ public sealed class NativeKvmEngine : IDisposable
         }
     }
 
+    internal static bool IsSessionTimedOut(long lastPeerActivityTick, long nowTick, int timeoutMs = SessionIdleTimeoutMs) =>
+        nowTick - lastPeerActivityTick >= timeoutMs;
+
+    /// <summary>
+    /// 自适应 UDP 鼠标发送最小间隔：已测 RTT ∈ (0, 1.5ms]（有线直连）走 2ms (~500Hz)，
+    /// 否则（Wi-Fi / 尚未测得 RTT / RTT &gt; 1.5ms）走 4ms (~250Hz)，将无线 WMM AC_VO 突发争用减半且仍高于 60–144Hz 刷新率。
+    /// </summary>
+    internal static int ComputeMinMouseSendIntervalMs(double latencyMs) =>
+        !double.IsNaN(latencyMs) && !double.IsInfinity(latencyMs) && latencyMs > 0 && latencyMs <= 1.5
+            ? 2
+            : 4;
+
+    /// <summary>计算本次发送节奏补偿的休眠毫秒数（&lt;1ms 不睡，&gt;=1ms 按 floor 截断并限制在 [1, minIntervalMs]）。</summary>
+    internal static int ComputePacingSleepMs(double remainingMs, int minIntervalMs) =>
+        double.IsNaN(remainingMs) || double.IsInfinity(remainingMs) || remainingMs < 1.0 || minIntervalMs <= 0
+            ? 0
+            : Math.Clamp((int)Math.Floor(remainingMs), 1, minIntervalMs);
+
     private async Task RunSessionLoopsAsync(KvmSecureChannel channel, KvmUdpMouseChannel udp, bool isServer, CancellationToken parentCt)
     {
         using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(parentCt);
         var ct = sessionCts.Token;
+        var lastPeerActivityTick = Environment.TickCount64;
+        var staleFilter = new KvmStaleUdpFilter();
+        var clickLatency = new ClickSyncLatencyStats();
 
         // 1) 专用最高优先级 UDP 鼠标线程：服务端负责接收探测包并直发鼠标位移；受控端负责阻塞收包并直接 SendInput
         Thread? mouseSenderThread = null;
@@ -316,7 +499,7 @@ public sealed class NativeKvmEngine : IDisposable
             };
             mouseSenderThread.Start();
         }
-        var udpRecvThread = new Thread(() => UdpMouseReceiveLoop(udp, isServer, ct))
+        var udpRecvThread = new Thread(() => UdpMouseReceiveLoop(udp, isServer, staleFilter, clickLatency, ct))
         {
             IsBackground = true,
             Name = "NativeMouseUdpReceiver",
@@ -334,35 +517,109 @@ public sealed class NativeKvmEngine : IDisposable
         };
         tcpWriterThread.Start();
 
-        // 3) 轻量级 RTT 心跳与 UDP 探测/保活（客户端前 10 秒高频探测确保服务端迅速锁定 UDP 端口）
+        // 3) 双向 TCP 心跳 + 断线看门狗 + UDP 探测保活：
+        //    两端均每 3s 经 TCP 发送 Ping（对端回复 Pong），任意一端休眠/断网导致 TCP 半开僵尸连接时，
+        //    首次写即触发 RST 或最迟 9s 心跳超时主动断链重连，绝不永久假在线。
         var pingTask = Task.Run(async () =>
         {
             var fastProbes = 12;
-            while (!ct.IsCancellationRequested)
+            var lastTcpPingTick = Environment.TickCount64;
+            try
             {
-                var delayMs = (!isServer && fastProbes > 0) ? 250 : 3000;
-                if (!isServer && fastProbes > 0) fastProbes--;
-                await Task.Delay(delayMs, ct).ConfigureAwait(false);
-                if (isServer)
-                    await channel.SendAsync(KvmPacketType.Ping, KvmSecureChannel.EncodePing(DateTime.UtcNow.Ticks), ct).ConfigureAwait(false);
-                else
-                    udp.Send(KvmUdpMousePacketType.Probe, 0, 0);
+                while (!ct.IsCancellationRequested)
+                {
+                    var delayMs = (!isServer && fastProbes > 0) ? 250 : HeartbeatIntervalMs;
+                    if (!isServer && fastProbes > 0) fastProbes--;
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+
+                    if (!isServer)
+                        udp.Send(KvmUdpMousePacketType.Probe, 0, 0);
+
+                    var now = Environment.TickCount64;
+                    if (IsSessionTimedOut(Volatile.Read(ref lastPeerActivityTick), now))
+                    {
+                        Log.Warn($"原生键鼠引擎({(isServer ? "服务端" : "客户端")}): {SessionIdleTimeoutMs / 1000}s 未收到对端心跳，判定连接已失活（可能发生休眠/断网），主动断开并重连");
+                        sessionCts.Cancel();
+                        channel.Abort();
+                        return;
+                    }
+
+                    if (isServer || now - lastTcpPingTick >= HeartbeatIntervalMs)
+                    {
+                        lastTcpPingTick = now;
+                        using var pingWriteCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        pingWriteCts.CancelAfter(HandshakeTimeoutMs);
+                        await channel.SendAsync(KvmPacketType.Ping, KvmSecureChannel.EncodePing(DateTime.UtcNow.Ticks), pingWriteCts.Token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                Log.Warn($"原生键鼠引擎({(isServer ? "服务端" : "客户端")}): TCP 心跳发送失败 ({ex.Message})，主动断开并重连");
+                sessionCts.Cancel();
+                channel.Abort();
             }
         }, ct);
 
+        // 4) 专用高优可靠输入 TCP 接收线程（严格保序，消除每帧 ThreadPool 切换延迟，并与原子定位+点击配对）
+        var tcpRecvDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Exception? tcpRecvError = null;
+        var tcpRecvThread = new Thread(() =>
+        {
+            var hasPendingSyncMove = false;
+            var syncX = 0;
+            var syncY = 0;
+            var syncRecvTs = 0L;
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var frame = channel.ReceiveSync();
+                    if (frame == null) break;
+                    Volatile.Write(ref lastPeerActivityTick, Environment.TickCount64);
+                    DispatchTcpFrameSync(channel, frame.Value, isServer, staleFilter, clickLatency,
+                        ref hasPendingSyncMove, ref syncX, ref syncY, ref syncRecvTs, ct);
+                }
+            }
+            catch (Exception ex) when (ct.IsCancellationRequested || ex is ObjectDisposedException or IOException)
+            {
+                // 会话取消或 Abort 唤醒阻塞读，正常结束
+            }
+            catch (Exception ex)
+            {
+                tcpRecvError = ex;
+            }
+            finally
+            {
+                if (hasPendingSyncMove && !isServer && OperatingSystem.IsWindows() && _injector is IWindowsInputSink flushInj)
+                {
+                    try { flushInj.MoveMouseAbsolute(syncX, syncY); } catch { }
+                }
+                tcpRecvDone.TrySetResult();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "NativeInputTcpReceiver",
+            Priority = ThreadPriority.Highest
+        };
+        tcpRecvThread.Start();
+
         try
         {
-            // 4) 可靠输入 TCP 接收循环
-            while (!ct.IsCancellationRequested)
-            {
-                var frame = await channel.ReceiveAsync(ct).ConfigureAwait(false);
-                if (frame == null) break;
-                await DispatchTcpFrameAsync(channel, frame.Value, isServer, ct).ConfigureAwait(false);
-            }
+            await tcpRecvDone.Task.ConfigureAwait(false);
+            if (tcpRecvError != null && !parentCt.IsCancellationRequested)
+                throw tcpRecvError;
+        }
+        catch (OperationCanceledException) when (!parentCt.IsCancellationRequested)
+        {
+            // 心跳看门狗主动触发的会话取消，正常返回以便外层循环重连或重新等待接入
         }
         finally
         {
             sessionCts.Cancel();
+            channel.Abort();
             _mouseDeltaSignal.Set();
             queue.Writer.TryComplete();
             try { udp.Dispose(); } catch { }
@@ -370,6 +627,7 @@ public sealed class NativeKvmEngine : IDisposable
             try { mouseSenderThread?.Join(500); } catch { }
             try { udpRecvThread.Join(500); } catch { }
             try { tcpWriterThread.Join(500); } catch { }
+            try { tcpRecvThread.Join(500); } catch { }
         }
     }
 
@@ -418,29 +676,34 @@ public sealed class NativeKvmEngine : IDisposable
         NotifyRemoteScreenChangedAsync(null);
     }
 
+    /// <summary>停手后单调尾帧补发间隔（ms）：累计 +6 / +22 / +60 / +120ms，覆盖企业 Wi-Fi 61–89ms AP 抖动窗且连续滑动零额外发包。</summary>
+    internal static readonly int[] TailResendDelaysMs = [6, 16, 38, 60];
+
     private void ServerMouseSenderLoop(KvmSecureChannel channel, KvmUdpMouseChannel udp, CancellationToken ct)
     {
         Span<byte> pairBuf = stackalloc byte[8];
         lock (_deltaGate) { _fracDx = 0; _fracDy = 0; }
 
-        // Wi-Fi 低抖动高频节奏：停手后的首包 0ms 立刻发出，连续高速滑动时合并为 ~500Hz (2ms，超 143Hz 刷新率 3.5 倍)；
-        // 停手后在 +4ms / +12ms 自动补发 2 帧相同终点的单调尾帧，即使 Wi-Fi 偶发丢弃尾包也绝不会出现“移动距离变短停半路”。
-        var minSendIntervalTicks = Stopwatch.Frequency * 2 / 1000;
-        var tailDelay1Ticks = Stopwatch.Frequency * 4 / 1000;
-        var tailDelay2Ticks = Stopwatch.Frequency * 8 / 1000;
+        // 自适应发送节奏：停手后首包 0ms 立刻发出；连续滑动时有线 (RTT<=1.5ms) 合并为 ~500Hz (2ms)，
+        // Wi-Fi/未知 RTT 合并为 ~250Hz (4ms) 以减半空口 AC_VO 突发争用；
+        // 停手后按 +6 / +16 / +38 / +60ms（累计 120ms）阶梯补发 4 帧相同终点的单调尾帧，覆盖 61–89ms AP 抖动窗。
+        var tailDelayTicks = new long[TailResendDelaysMs.Length];
+        for (var i = 0; i < TailResendDelaysMs.Length; i++)
+            tailDelayTicks[i] = Stopwatch.Frequency * TailResendDelaysMs[i] / 1000;
         var lastSendTimestamp = 0L;
-        var tailResendsRemaining = 0;
+        var tailResendIndex = tailDelayTicks.Length;
         var nextTailResendTimestamp = 0L;
+        var lastLoggedIntervalMs = 0;
 
         while (!ct.IsCancellationRequested)
         {
             var waitTimeoutMs = 100;
-            if (tailResendsRemaining > 0 && _router.IsControllingRemote)
+            if (tailResendIndex < tailDelayTicks.Length && _router.IsControllingRemote)
             {
                 var remainTicks = nextTailResendTimestamp - Stopwatch.GetTimestamp();
                 waitTimeoutMs = remainTicks <= 0
                     ? 0
-                    : Math.Clamp((int)Math.Ceiling(remainTicks * 1000.0 / Stopwatch.Frequency), 1, 12);
+                    : Math.Clamp((int)Math.Ceiling(remainTicks * 1000.0 / Stopwatch.Frequency), 1, 65);
             }
             if (waitTimeoutMs > 0) _mouseDeltaSignal.WaitOne(waitTimeoutMs);
             if (ct.IsCancellationRequested) break;
@@ -458,7 +721,7 @@ public sealed class NativeKvmEngine : IDisposable
                     {
                         if (enterStep.Kind == KvmRouteActionKind.ReturnLocal)
                         {
-                            tailResendsRemaining = 0;
+                            tailResendIndex = tailDelayTicks.Length;
                             CompleteReturnLocal(enterStep);
                             continue;
                         }
@@ -467,100 +730,126 @@ public sealed class NativeKvmEngine : IDisposable
                     }
 
                     lastSendTimestamp = Stopwatch.GetTimestamp();
-                    if (udp.Send(KvmUdpMousePacketType.MouseMove, ex, ey))
+                    // 无论 UDP 是否已锁定，穿屏瞬间都同时经可靠 TCP 发送 ScreenEnter：
+                    // 通知受控端立即强制切换 Winlogon 锁屏桌面并唤醒休眠显示器，同时 UDP 保持 0ms 首帧位移。
+                    EnqueueReliable(new(KvmPacketType.ScreenEnter, ex, ey, default, default));
+                    if (udp.SendCurrent(KvmUdpMousePacketType.MouseMove, ReadCurrentRemoteCursor, out _, out _))
                     {
-                        tailResendsRemaining = 2;
-                        nextTailResendTimestamp = lastSendTimestamp + tailDelay1Ticks;
+                        tailResendIndex = 0;
+                        nextTailResendTimestamp = lastSendTimestamp + tailDelayTicks[0];
                     }
                     else
                     {
-                        tailResendsRemaining = 0;
-                        EnqueueReliable(new(KvmPacketType.ScreenEnter, ex, ey, default, default));
+                        tailResendIndex = tailDelayTicks.Length;
                     }
                     continue;
                 }
-                tailResendsRemaining = 0;
+                tailResendIndex = tailDelayTicks.Length;
             }
 
             if (Volatile.Read(ref _pendingDx) == 0 && Volatile.Read(ref _pendingDy) == 0)
             {
-                if (tailResendsRemaining > 0)
+                if (tailResendIndex < tailDelayTicks.Length)
                 {
                     if (!_router.IsControllingRemote)
                     {
-                        tailResendsRemaining = 0;
+                        tailResendIndex = tailDelayTicks.Length;
                         continue;
                     }
                     var nowTail = Stopwatch.GetTimestamp();
                     if (nowTail >= nextTailResendTimestamp)
                     {
-                        var (tx, ty) = _router.RemoteCursor;
-                        if (udp.Send(KvmUdpMousePacketType.MouseMove, tx, ty))
+                        if (udp.SendCurrent(KvmUdpMousePacketType.MouseMove, ReadCurrentRemoteCursor, out _, out _))
                         {
-                            tailResendsRemaining--;
-                            if (tailResendsRemaining > 0)
-                                nextTailResendTimestamp = nowTail + tailDelay2Ticks;
+                            tailResendIndex++;
+                            if (tailResendIndex < tailDelayTicks.Length)
+                                nextTailResendTimestamp = nowTail + tailDelayTicks[tailResendIndex];
                         }
                         else
                         {
-                            tailResendsRemaining = 0;
+                            tailResendIndex = tailDelayTicks.Length;
                         }
                     }
                 }
                 continue;
             }
 
+            var curRttMs = Volatile.Read(ref _latencyMs);
+            var minIntervalMs = ComputeMinMouseSendIntervalMs(curRttMs);
+            if (minIntervalMs != lastLoggedIntervalMs)
+            {
+                lastLoggedIntervalMs = minIntervalMs;
+                Log.Info($"原生键鼠 UDP 发送节奏: {(minIntervalMs == 2 ? "有线低延迟" : "Wi-Fi 抗突发")} {minIntervalMs}ms (~{1000 / minIntervalMs}Hz), RTT={curRttMs:0.0}ms");
+            }
+            var minSendIntervalTicks = Stopwatch.Frequency * minIntervalMs / 1000;
             var nowSw = Stopwatch.GetTimestamp();
             var elapsed = nowSw - lastSendTimestamp;
             if (lastSendTimestamp != 0 && elapsed < minSendIntervalTicks)
             {
                 var remainingMs = (minSendIntervalTicks - elapsed) * 1000.0 / Stopwatch.Frequency;
-                if (remainingMs >= 1.0) Thread.Sleep(1);
+                var sleepMs = ComputePacingSleepMs(remainingMs, minIntervalMs);
+                if (sleepMs > 0) Thread.Sleep(sleepMs);
             }
 
             if (!TryApplyPendingDelta(out var step))
             {
-                if (!_router.IsControllingRemote) tailResendsRemaining = 0;
+                if (!_router.IsControllingRemote) tailResendIndex = tailDelayTicks.Length;
                 continue;
             }
             if (step.Kind == KvmRouteActionKind.ReturnLocal)
             {
                 lastSendTimestamp = 0;
-                tailResendsRemaining = 0;
+                tailResendIndex = tailDelayTicks.Length;
                 CompleteReturnLocal(step);
                 continue;
             }
 
             lastSendTimestamp = Stopwatch.GetTimestamp();
-            // 首选零延迟独立 UDP 通道；若 UDP 尚未完成对端端口探测则平滑退回专用输入 TCP
-            if (udp.Send(KvmUdpMousePacketType.MouseMove, step.TargetX, step.TargetY))
+            // 首选零延迟独立 UDP 通道（在发送锁内读取最新权威坐标）；若 UDP 尚未探测锁定对端则退回专用输入 TCP
+            if (udp.SendCurrent(KvmUdpMousePacketType.MouseMove, ReadCurrentRemoteCursor, out _, out _))
             {
-                tailResendsRemaining = 2;
-                nextTailResendTimestamp = lastSendTimestamp + tailDelay1Ticks;
+                tailResendIndex = 0;
+                nextTailResendTimestamp = lastSendTimestamp + tailDelayTicks[0];
             }
-            else
+            else if (_router.IsControllingRemote)
             {
-                tailResendsRemaining = 0;
-                KvmSecureChannel.WriteIntPair(pairBuf, step.TargetX, step.TargetY);
+                tailResendIndex = tailDelayTicks.Length;
+                var (tx, ty) = _router.RemoteCursor;
+                KvmSecureChannel.WriteIntPair(pairBuf, tx, ty);
                 try { channel.SendSync(KvmPacketType.MouseMove, pairBuf); } catch { break; }
             }
         }
     }
 
-    private void UdpMouseReceiveLoop(KvmUdpMouseChannel udp, bool isServer, CancellationToken ct)
+    private (bool Ok, int X, int Y) ReadCurrentRemoteCursor()
+    {
+        if (!_router.IsControllingRemote) return (false, 0, 0);
+        var (tx, ty) = _router.RemoteCursor;
+        return (true, tx, ty);
+    }
+
+    private void UdpMouseReceiveLoop(
+        KvmUdpMouseChannel udp,
+        bool isServer,
+        KvmStaleUdpFilter staleFilter,
+        ClickSyncLatencyStats clickLatency,
+        CancellationToken ct)
     {
         var clientProbeLogged = false;
         var clientMoveLogged = false;
         var lastStatsLogTick = Environment.TickCount64;
         var lastLoggedLost = 0L;
         var lastLoggedOoo = 0L;
+        var lastLoggedStale = 0L;
+        var lastLoggedDropped = 0L;
         var coalescedBursts = 0L;
+        var lastLoggedCoalesced = 0L;
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                if (!udp.TryReceiveBlocking(out var type, out var x, out var y, out var source)) continue;
+                if (!udp.TryReceiveBlocking(out var type, out var x, out var y, out var source, out var udpSeq)) continue;
                 if (isServer)
                 {
                     if (type == KvmUdpMousePacketType.Probe)
@@ -600,15 +889,23 @@ public sealed class NativeKvmEngine : IDisposable
                             Log.Info($"原生键鼠引擎: 已开始经独立 UDP 通道直收鼠标位移（来源 {source}）");
                         }
 
-                        // 若 Wi-Fi 突发同时送达多帧已排队坐标，立即排空内核接收缓冲区直接注入最新绝对坐标，消除排队滞后
+                        var dropEnabled = _settings().NativeKvmDropStaleUdp;
+                        var nowTick = Environment.TickCount64;
+                        var hasValidMove = !CheckAndLogStaleUdp(staleFilter, udpSeq, x, y, dropEnabled, nowTick);
+
+                        // 若 Wi-Fi 突发同时送达多帧已排队坐标，立即排空内核接收缓冲区直接注入最新有效绝对坐标，消除排队滞后
                         var drained = 0;
-                        while (drained < 64 && udp.TryReceiveNonBlocking(out var nextType, out var nx, out var ny, out _))
+                        while (drained < 64 && udp.TryReceiveNonBlocking(out var nextType, out var nx, out var ny, out _, out var nextSeq))
                         {
                             if (nextType == KvmUdpMousePacketType.MouseMove)
                             {
-                                x = nx;
-                                y = ny;
                                 drained++;
+                                if (!CheckAndLogStaleUdp(staleFilter, nextSeq, nx, ny, dropEnabled, nowTick))
+                                {
+                                    x = nx;
+                                    y = ny;
+                                    hasValidMove = true;
+                                }
                             }
                             else if (nextType == KvmUdpMousePacketType.Probe && !clientProbeLogged)
                             {
@@ -618,19 +915,41 @@ public sealed class NativeKvmEngine : IDisposable
                         }
                         if (drained > 0) coalescedBursts += drained;
 
-                        if (OperatingSystem.IsWindows() && _injector is IWindowsInputSink inj)
+                        if (hasValidMove && OperatingSystem.IsWindows() && _injector is IWindowsInputSink inj)
                             inj.MoveMouseAbsolute(x, y);
 
-                        var nowTick = Environment.TickCount64;
                         if (nowTick - lastStatsLogTick >= 30_000)
                         {
                             lastStatsLogTick = nowTick;
                             var stats = udp.GetStats();
-                            if (stats.LostSeqGaps > lastLoggedLost || stats.OutOfOrder > lastLoggedOoo)
+                            var stale = staleFilter.GetStatsSnapshot();
+                            var deltaCoalesced = coalescedBursts - lastLoggedCoalesced;
+                            var deltaStale = stale.StaleCount - lastLoggedStale;
+                            var deltaDropped = stale.DroppedCount - lastLoggedDropped;
+                            var clickLat = clickLatency.Consume();
+                            var deskPart = string.Empty;
+                            if (OperatingSystem.IsWindows() && _injector is WindowsInputInjector localInj)
                             {
-                                Log.Info($"原生键鼠 UDP 链路统计: 收包={stats.Received}, 新增丢包缺口={stats.LostSeqGaps - lastLoggedLost} (累计 {stats.LostSeqGaps}), 乱序={stats.OutOfOrder - lastLoggedOoo}, 突发合并={coalescedBursts}");
+                                var ds = localInj.ConsumeDesktopCheckStats();
+                                if (ds.Count > 0)
+                                    deskPart = $", 桌面检查={ds.Count}(idle={ds.IdleCount},max={ds.MaxMs:0.00}ms,>=1ms={ds.Over1Ms})";
+                            }
+                            if (stats.LostSeqGaps > lastLoggedLost
+                                || stats.OutOfOrder > lastLoggedOoo
+                                || deltaCoalesced >= 30
+                                || deltaStale > 0
+                                || clickLat.Count > 0
+                                || deskPart.Length > 0)
+                            {
+                                var clickPart = clickLat.Count > 0
+                                    ? $", 点击同步→注入={clickLat.AvgMs:0.00}/{clickLat.MaxMs:0.00}ms (n={clickLat.Count})"
+                                    : string.Empty;
+                                Log.Info($"原生键鼠 UDP 链路统计: 收包={stats.Received}, 新增丢包缺口={stats.LostSeqGaps - lastLoggedLost} (累计 {stats.LostSeqGaps}), 乱序={stats.OutOfOrder - lastLoggedOoo}, 突发合并=+{deltaCoalesced} (累计 {coalescedBursts}), 过期UDP=+{deltaStale}(丢弃+{deltaDropped}, 过滤={(dropEnabled ? "开" : "关")}, 最大回跳={stale.MaxJumpPx:0.0}px, 累计 {stale.StaleCount}){clickPart}{deskPart}");
                                 lastLoggedLost = stats.LostSeqGaps;
                                 lastLoggedOoo = stats.OutOfOrder;
+                                lastLoggedStale = stale.StaleCount;
+                                lastLoggedDropped = stale.DroppedCount;
+                                staleFilter.ResetMaxJump();
                             }
                         }
                     }
@@ -643,6 +962,19 @@ public sealed class NativeKvmEngine : IDisposable
                 Thread.Sleep(50);
             }
         }
+    }
+
+    private static bool CheckAndLogStaleUdp(KvmStaleUdpFilter filter, uint udpSeq, int x, int y, bool dropEnabled, long nowTickMs)
+    {
+        var drop = filter.EvaluateUdpMove(udpSeq, x, y, dropEnabled, nowTickMs,
+            out var jumpPx, out var syncSeq, out var syncX, out var syncY, out var shouldLog, out var suppressed);
+        if (shouldLog)
+        {
+            var action = drop ? "已拦截" : "观测未拦截(A/B关)";
+            Log.Info($"原生键鼠防回跳: {action} 过期UDP seq={udpSeq} <= syncSeq={syncSeq}，坐标 ({x},{y}) vs 同步点 ({syncX},{syncY})，潜在回跳={jumpPx:0.0}px"
+                     + (suppressed > 0 ? $" (1s内省略 {suppressed} 次)" : string.Empty));
+        }
+        return drop;
     }
 
     private static void TryRaiseProcessPriority()
@@ -659,6 +991,7 @@ public sealed class NativeKvmEngine : IDisposable
 
     private void ReliableInputWriterLoop(KvmSecureChannel channel, Channel<QueuedInputEvent> queue, CancellationToken ct)
     {
+        Span<byte> buf12 = stackalloc byte[KvmSecureChannel.MouseMoveSyncPayloadBytes];
         Span<byte> buf8 = stackalloc byte[8];
         Span<byte> buf6 = stackalloc byte[6];
         Span<byte> buf4 = stackalloc byte[4];
@@ -686,10 +1019,17 @@ public sealed class NativeKvmEngine : IDisposable
                             System.Buffers.Binary.BinaryPrimitives.WriteInt16BigEndian(buf4.Slice(2, 2), (short)ev.B);
                             channel.SendSync(KvmPacketType.MouseWheel, buf4);
                             break;
+                        case KvmPacketType.MouseMove when ev.HasSyncSeq:
+                            KvmSecureChannel.WriteMouseMoveWithSync(buf12, ev.A, ev.B, ev.SyncUdpSeq);
+                            channel.SendSync(KvmPacketType.MouseMove, buf12);
+                            break;
                         case KvmPacketType.ScreenEnter:
                         case KvmPacketType.MouseMove:
                             KvmSecureChannel.WriteIntPair(buf8, ev.A, ev.B);
                             channel.SendSync(ev.Type, buf8);
+                            break;
+                        case KvmPacketType.ScreenMetrics:
+                            channel.SendSync(KvmPacketType.ScreenMetrics, KvmSecureChannel.EncodeMetrics(ev.Metrics));
                             break;
                         case KvmPacketType.ScreenLeave:
                         case KvmPacketType.ReleaseAllKeys:
@@ -702,31 +1042,63 @@ public sealed class NativeKvmEngine : IDisposable
         catch { }
     }
 
-    private async Task DispatchTcpFrameAsync(KvmSecureChannel channel, KvmFrame frame, bool isServer, CancellationToken ct)
+    private void DispatchTcpFrameSync(
+        KvmSecureChannel channel,
+        KvmFrame frame,
+        bool isServer,
+        KvmStaleUdpFilter staleFilter,
+        ClickSyncLatencyStats clickLatency,
+        ref bool hasPendingSyncMove,
+        ref int syncX,
+        ref int syncY,
+        ref long syncRecvTs,
+        CancellationToken ct)
     {
+        if (frame.Type != KvmPacketType.MouseButton && frame.Type != KvmPacketType.MouseMove && hasPendingSyncMove)
+        {
+            hasPendingSyncMove = false;
+            if (!isServer && OperatingSystem.IsWindows() && _injector is IWindowsInputSink flushInj)
+                flushInj.MoveMouseAbsolute(syncX, syncY);
+        }
+
         switch (frame.Type)
         {
             case KvmPacketType.Ping:
-                await channel.SendAsync(KvmPacketType.Pong, frame.Payload, ct).ConfigureAwait(false);
+                try { channel.SendSync(KvmPacketType.Pong, frame.Payload); } catch { }
                 break;
             case KvmPacketType.Pong:
                 var sent = KvmSecureChannel.DecodePing(frame.Payload);
-                lock (_gate) _latencyMs = Math.Max(0.1, (DateTime.UtcNow.Ticks - sent) / (double)TimeSpan.TicksPerMillisecond);
-                Changed?.Invoke();
+                var rtt = Math.Max(0.1, (DateTime.UtcNow.Ticks - sent) / (double)TimeSpan.TicksPerMillisecond);
+                lock (_gate) Volatile.Write(ref _latencyMs, rtt);
+                ThreadPool.UnsafeQueueUserWorkItem(static cb => { try { ((Action?)cb)?.Invoke(); } catch { } }, Changed);
+                break;
+            case KvmPacketType.ScreenMetrics:
+                if (isServer && frame.Payload.Length >= 16)
+                {
+                    var m = KvmSecureChannel.DecodeMetrics(frame.Payload);
+                    Log.Info($"原生键鼠引擎: 收到受控端虚拟桌面边界 ({m.Left},{m.Top}) {m.Width}×{m.Height}");
+                }
                 break;
             case KvmPacketType.ClipboardText:
                 if (_settings().NativeClipboardSync && OperatingSystem.IsWindows() && _clipboard is NativeClipboardEngine textClip)
-                    await textClip.ApplyRemoteTextAsync(Encoding.UTF8.GetString(frame.Payload)).ConfigureAwait(false);
+                {
+                    var text = Encoding.UTF8.GetString(frame.Payload);
+                    _ = Task.Run(() => textClip.ApplyRemoteTextAsync(text), ct);
+                }
                 break;
             case KvmPacketType.ClipboardImage:
                 if (_settings().NativeClipboardSync && OperatingSystem.IsWindows() && _clipboard is NativeClipboardEngine imgClip)
-                    await imgClip.ApplyRemoteImageAsync(frame.Payload).ConfigureAwait(false);
+                {
+                    var bytes = frame.Payload;
+                    _ = Task.Run(() => imgClip.ApplyRemoteImageAsync(bytes), ct);
+                }
                 break;
             case KvmPacketType.ScreenEnter:
                 if (!isServer && OperatingSystem.IsWindows() && _injector is IWindowsInputSink enterInj)
                 {
+                    if (!enterInj.SupportsSecureDesktop) TryRecoverSystemInjectorAsync();
                     var (x, y) = KvmSecureChannel.DecodeIntPair(frame.Payload);
-                    enterInj.MoveMouseAbsolute(x, y);
+                    enterInj.OnScreenEnter(x, y);
                 }
                 break;
             case KvmPacketType.ScreenLeave:
@@ -737,13 +1109,44 @@ public sealed class NativeKvmEngine : IDisposable
             case KvmPacketType.MouseMove:
                 if (!isServer && OperatingSystem.IsWindows() && _injector is IWindowsInputSink moveInj)
                 {
-                    var (x, y) = KvmSecureChannel.DecodeIntPair(frame.Payload);
-                    moveInj.MoveMouseAbsolute(x, y);
+                    var (x, y, hasSync, syncSeq) = KvmSecureChannel.DecodeMouseMoveSync(frame.Payload);
+                    if (hasSync)
+                    {
+                        staleFilter.RecordTcpSync(syncSeq, x, y);
+                        // 先前若连续收到两帧带同步序号的 MouseMove，冲刷前一条后暂存最新一条以与紧随其后的 MouseButton 原子注入
+                        if (hasPendingSyncMove)
+                            moveInj.MoveMouseAbsolute(syncX, syncY);
+                        syncX = x;
+                        syncY = y;
+                        syncRecvTs = Stopwatch.GetTimestamp();
+                        hasPendingSyncMove = true;
+                    }
+                    else
+                    {
+                        if (hasPendingSyncMove)
+                        {
+                            moveInj.MoveMouseAbsolute(syncX, syncY);
+                            hasPendingSyncMove = false;
+                        }
+                        moveInj.MoveMouseAbsolute(x, y);
+                    }
                 }
                 break;
             case KvmPacketType.MouseButton:
                 if (!isServer && OperatingSystem.IsWindows() && _injector is IWindowsInputSink btnInj)
-                    btnInj.SendMouseButton(KvmSecureChannel.DecodeMouseButton(frame.Payload));
+                {
+                    var btn = KvmSecureChannel.DecodeMouseButton(frame.Payload);
+                    if (hasPendingSyncMove)
+                    {
+                        hasPendingSyncMove = false;
+                        btnInj.MoveAndMouseButton(syncX, syncY, btn);
+                        clickLatency.Record(Stopwatch.GetTimestamp() - syncRecvTs);
+                    }
+                    else
+                    {
+                        btnInj.SendMouseButton(btn);
+                    }
+                }
                 break;
             case KvmPacketType.MouseWheel:
                 if (!isServer && OperatingSystem.IsWindows() && _injector is IWindowsInputSink wheelInj)
@@ -822,8 +1225,9 @@ public sealed class NativeKvmEngine : IDisposable
         }
         if (!_router.IsControllingRemote) return;
         var (tx, ty) = _router.RemoteCursor;
-        // 点击/滚轮前经可靠 TCP 先同步权威终点坐标，彻底防止快甩即点因 UDP 尚未送达或丢包而点偏/停短
-        EnqueueReliable(new(KvmPacketType.MouseMove, tx, ty, default, default));
+        var syncUdpSeq = _udpMouse?.LastSentMouseMoveSeq ?? 0;
+        // 点击/滚轮前经可靠 TCP 先同步权威终点坐标并附带最新已分配 UDP MouseMove 序号，彻底防止快甩即点因 UDP 迟到而回跳或点偏
+        EnqueueReliable(new(KvmPacketType.MouseMove, tx, ty, default, default, syncUdpSeq, HasSyncSeq: true));
         _mouseDeltaSignal.Set();
     }
 
@@ -943,6 +1347,32 @@ public sealed class NativeKvmEngine : IDisposable
             _lastError = string.Empty;
         }
         Changed?.Invoke();
+    }
+
+    private void TryRecoverSystemInjectorAsync()
+    {
+        if (!OperatingSystem.IsWindows() || !ProcessUtil.IsElevated()) return;
+        var now = Environment.TickCount64;
+        var prev = Interlocked.Read(ref _lastHelperRecoveryTick);
+        if (prev != 0 && now - prev < 15_000) return;
+        if (Interlocked.CompareExchange(ref _lastHelperRecoveryTick, now, prev) != prev) return;
+        _ = Task.Run(() =>
+        {
+            var fresh = WindowsSystemInputBridge.TryStart();
+            if (fresh == null) return;
+            IWindowsInputSink? old = null;
+            lock (_gate)
+            {
+                if (_runningRole != DeskflowRole.Client)
+                {
+                    fresh.Dispose();
+                    return;
+                }
+                old = _injector as IWindowsInputSink;
+                _injector = fresh;
+            }
+            try { old?.Dispose(); } catch { }
+        });
     }
 
     private void DetachSession()

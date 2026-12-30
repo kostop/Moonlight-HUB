@@ -57,10 +57,16 @@
                         <CheckBox x:Name="WatchdogEnabled">
                             <TextBlock Text="启用守护（自动恢复消失的虚拟屏 / 重启异常的 Sunshine / 睡眠唤醒后复核）" TextWrapping="Wrap" />
                         </CheckBox>
-                        <CheckBox x:Name="ConfirmStandby">
+                        <CheckBox x:Name="ConfirmStandby" IsVisible="False">
                             <TextBlock Text="平板断开时先保留副屏并弹窗询问是否关闭（平板重新连上时提示自动消失；仅“主屏 + 副屏”方案，下次应用方案时生效）" TextWrapping="Wrap" />
                         </CheckBox>
                         <CheckBox x:Name="HighPriority" Content="以高优先级运行 Sunshine 进程" />
+                        <CheckBox x:Name="PerMonitorShowDesktop" IsCheckedChanged="PerMonitorShowDesktop_Changed">
+                            <TextBlock Text="仅最小化当前鼠标所在屏幕的窗口（Win+D 单屏显示桌面，不影响其他屏幕及远端电脑）" TextWrapping="Wrap" />
+                        </CheckBox>
+                        <CheckBox x:Name="AutoUsbTabletStream" IsCheckedChanged="AutoUsbTabletStream_Changed">
+                            <TextBlock Text="插上平板 USB 自动无感切换有线串流（拔线自动切回 Wi-Fi）" TextWrapping="Wrap" />
+                        </CheckBox>
                     </StackPanel>
                     <CheckBox x:Name="CloseToTray" Content="点击关闭按钮时隐藏到托盘" />
                     <StackPanel x:Name="WinRunBottom">

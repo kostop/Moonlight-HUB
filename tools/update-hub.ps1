@@ -2,6 +2,8 @@
 param(
     # SkipBuild: 直接用已存在的 dist-staging 发布产物。
     [switch]$SkipBuild,
+    # ReuseDistRuntime: 跳过 bundle-runtime.ps1，直接复用当前 dist 的 deskflow/sunshine/drivers/tools 运行时目录。
+    [switch]$ReuseDistRuntime,
     # 内部使用：已提权的第二阶段
     [switch]$Elevated
 )
@@ -26,11 +28,61 @@ if (-not $SkipBuild -and -not $Elevated) {
     & dotnet publish (Join-Path $src 'MoonlightHub.csproj') -c Release -f net9.0-windows -r win-x64 --self-contained false -o $staging -nologo -v q
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败 ($LASTEXITCODE)" }
     & dotnet build-server shutdown | Out-Null
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'bundle-runtime.ps1') -Target $staging
+    if ($ReuseDistRuntime) {
+        Write-Output "== 复用 $dist 现有运行时目录（跳过 bundle-runtime.ps1） =="
+        foreach ($sub in 'deskflow', 'sunshine', 'drivers', 'tools') {
+            $srcSub = Join-Path $dist $sub
+            if (-not (Test-Path -LiteralPath $srcSub)) {
+                if ($sub -eq 'tools') { continue }
+                throw "找不到要复用的运行时目录: $srcSub"
+            }
+            $dstSub = Join-Path $staging $sub
+            if ($sub -ne 'tools' -and (Test-Path -LiteralPath $dstSub)) {
+                Remove-Item -LiteralPath $dstSub -Recurse -Force
+            }
+            New-Item -ItemType Directory -Path $dstSub -Force | Out-Null
+            $copied = 0
+            Get-ChildItem -LiteralPath $srcSub -Recurse -File | ForEach-Object {
+                $rel = $_.FullName.Substring($srcSub.Length).TrimStart('\')
+                $dstFile = Join-Path $dstSub $rel
+                New-Item -ItemType Directory -Path (Split-Path $dstFile -Parent) -Force | Out-Null
+                # 以共享读方式逐字节复制，不中断正在运行的 deskflow-core / sunshine；若无法读取则中止
+                $inStream = [IO.File]::Open($_.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                try {
+                    $outStream = [IO.File]::Open($dstFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try {
+                        $inStream.CopyTo($outStream)
+                    } finally {
+                        $outStream.Dispose()
+                    }
+                } finally {
+                    $inStream.Dispose()
+                }
+                $copied++
+            }
+            Write-Output ("已复用 {0}\ -> {1} ({2} 个文件)" -f $sub, $dstSub, $copied)
+        }
+        $distCore = Join-Path $dist 'deskflow\deskflow-core.exe'
+        $stagingCore = Join-Path $staging 'deskflow\deskflow-core.exe'
+        if (-not (Test-Path -LiteralPath $distCore) -or -not (Test-Path -LiteralPath $stagingCore)) {
+            throw "缺少 deskflow-core.exe，已中止热替换"
+        }
+        $distHash = (Get-FileHash -LiteralPath $distCore -Algorithm SHA256).Hash
+        $stagingHash = (Get-FileHash -LiteralPath $stagingCore -Algorithm SHA256).Hash
+        if ($distHash -ne $stagingHash) {
+            throw "deskflow-core.exe 哈希校验不一致: dist=$distHash staging=$stagingHash"
+        }
+        Write-Output ("已校验 deskflow-core.exe SHA256 一致: {0}" -f $stagingHash)
+    } else {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'bundle-runtime.ps1') -Target $staging
+        if ($LASTEXITCODE -ne 0) {
+            throw "bundle-runtime.ps1 失败 (exit=$LASTEXITCODE)，已中止热替换（请检查上方输出中的 Sunshine/VDD/Deskflow 打包错误）"
+        }
+    }
 }
 
 if (-not $isAdmin) {
-    Write-Output '== 以管理员权限执行热替换（输出见 ' + $logFile + '） =='
+    Write-Output "== 以管理员权限执行热替换（输出见 $logFile） =="
     if (Test-Path $logFile) { Remove-Item $logFile -Force }
     $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -PassThru -WindowStyle Hidden -ArgumentList @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'), '-SkipBuild', '-Elevated')

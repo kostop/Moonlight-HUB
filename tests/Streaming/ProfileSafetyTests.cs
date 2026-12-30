@@ -27,6 +27,65 @@ internal static class ProfileSafetyTests
         tests.Add(("关闭待机功能时不恢复自动设置尺寸", () => ExpectRestored(ProfileMode.Extend, OutputId, false, OutputId, idleOff: false)));
         tests.Add(("独立扩展屏恢复明确目标的历史尺寸", () => ExpectRestored(ProfileMode.Extend, OutputId, true, OutputId)));
         tests.Add(("仅虚拟屏恢复明确目标的历史尺寸", () => ExpectRestored(ProfileMode.VirtualOnly, OutputId, true, OutputId)));
+        tests.Add(("方案分辨率已被客户端模式覆盖时仍需关闭自动匹配", TestDisableAutoMatchWhenEffectiveDiffers));
+        tests.Add(("关闭自动匹配后目标分辨率与 dd_manual_resolution 使用方案值", TestManualResolutionOverridesLastClientMode));
+    }
+
+    private static void TestDisableAutoMatchWhenEffectiveDiffers()
+    {
+        var spec = new VirtualDisplaySpec { InstanceId = 1, Width = 1920, Height = 1200, RefreshRate = 120 };
+        var profile = new Profile
+        {
+            Id = "extend-1",
+            Mode = ProfileMode.Extend,
+            AutoMatchClientResolution = true,
+            VirtualDisplays = [spec]
+        };
+        Program.Assert(
+            ProfileEngine.ShouldDisableAutoMatch(profile, spec, 1920, 1200, (2000, 1200)),
+            "方案值已为 1920×1200 但生效值为 2000×1200 时，必须关闭 AutoMatchClientResolution");
+        Program.Assert(
+            ProfileEngine.ShouldDisableAutoMatch(profile, spec, 1600, 900, (1920, 1200)),
+            "方案值与请求分辨率不同时，必须关闭 AutoMatchClientResolution");
+        Program.Assert(
+            !ProfileEngine.ShouldDisableAutoMatch(profile, spec, 1920, 1200, (1920, 1200)),
+            "方案值与生效值均已匹配请求分辨率时，不应额外关闭 AutoMatchClientResolution");
+        profile.AutoMatchClientResolution = false;
+        Program.Assert(
+            !ProfileEngine.ShouldDisableAutoMatch(profile, spec, 1920, 1200, (2000, 1200)),
+            "AutoMatchClientResolution 已关闭时应返回 false");
+    }
+
+    private static void TestManualResolutionOverridesLastClientMode()
+    {
+        var spec = new VirtualDisplaySpec { InstanceId = 1, Width = 1920, Height = 1200, RefreshRate = 120 };
+        var profile = new Profile
+        {
+            Id = "extend-1",
+            Mode = ProfileMode.Extend,
+            AutoMatchClientResolution = true,
+            IdleOff = true,
+            VirtualDisplays = [spec]
+        };
+        var settings = new HubSettings { Profiles = [profile], Instances = [new InstanceSpec { Id = 1 }] };
+        var state = new HubState
+        {
+            ActiveProfileId = profile.Id,
+            LastClientMode = { [1] = new ClientMode(2000, 1200, 60) }
+        };
+        using var vdd = new ParsecVdd();
+        var engine = new ProfileEngine(settings, state, vdd, new SunshineInstanceManager(settings));
+
+        Program.Assert(engine.TargetResolution(profile, spec, null) == (2000, 1200),
+            "开启 AutoMatchClientResolution 时应返回 LastClientMode");
+        Program.Assert(engine.ComputeDd(profile, spec, null) is { Width: 2000, Height: 1200 },
+            "开启 AutoMatchClientResolution 时 dd_manual_resolution 应使用 LastClientMode");
+
+        profile.AutoMatchClientResolution = false;
+        Program.Assert(engine.TargetResolution(profile, spec, null) == (1920, 1200),
+            "关闭 AutoMatchClientResolution 后应返回方案分辨率 1920×1200");
+        Program.Assert(engine.ComputeDd(profile, spec, null) is { Width: 1920, Height: 1200 },
+            "关闭 AutoMatchClientResolution 后 dd_manual_resolution 应使用方案分辨率 1920×1200");
     }
 
     /// <param name="mode">当前方案模式。</param>

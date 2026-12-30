@@ -95,6 +95,7 @@ public sealed class KvmUdpMouseChannel : IDisposable
     private readonly byte[] _recvAad = new byte[13];
     private readonly object _sendGate = new();
     private long _sendSeq;
+    private long _lastAssignedMoveSeq;
     private long _lastRecvSeq;
     private long _sentPackets;
     private long _receivedPackets;
@@ -109,6 +110,12 @@ public sealed class KvmUdpMouseChannel : IDisposable
     public bool HasPeerEndpoint => _remoteEndPoint != null;
     public int SendBufferBytes => _socket.SendBufferSize;
     public int ReceiveBufferBytes => _socket.ReceiveBufferSize;
+    /// <summary>已分配并准备发送/已发出的最新 MouseMove 序号（低 32 位，0 表示尚未发送过 MouseMove）。</summary>
+    public uint LastSentMouseMoveSeq => unchecked((uint)Volatile.Read(ref _lastAssignedMoveSeq));
+
+    /// <summary>回绕安全的 uint32 序号比较：判断 <paramref name="seq"/> 是否不晚于 <paramref name="referenceSeq"/>。</summary>
+    public static bool IsUdpSeqAtOrBefore(uint seq, uint referenceSeq) =>
+        unchecked((int)(seq - referenceSeq)) <= 0;
 
     /// <summary>返回当前独立 UDP 鼠标通道的收发与丢包统计（原子快照）。</summary>
     public (long Sent, long Received, long LostSeqGaps, long OutOfOrder) GetStats() => (
@@ -164,75 +171,107 @@ public sealed class KvmUdpMouseChannel : IDisposable
         lock (_sendGate)
         {
             if (_disposed) return false;
-            var seq = Interlocked.Increment(ref _sendSeq);
-            BinaryPrimitives.WriteUInt32BigEndian(_sendBuf.AsSpan(0, 4), Magic);
-            _sendBuf[4] = (byte)type;
-            BinaryPrimitives.WriteInt64BigEndian(_sendBuf.AsSpan(5, 8), seq);
+            return SendLocked(ep, type, x, y);
+        }
+    }
 
-            Buffer.BlockCopy(_sendNoncePrefix, 0, _sendNonce, 0, 4);
-            BinaryPrimitives.WriteInt64BigEndian(_sendNonce.AsSpan(4, 8), seq);
-            Buffer.BlockCopy(_sendBuf, 0, _sendAad, 0, 13);
+    /// <summary>在发送锁内读取最新权威坐标并分配单调序号发送，确保旧坐标绝不可能获得比 TCP syncSeq 更大的 UDP 序号。</summary>
+    public bool SendCurrent(KvmUdpMousePacketType type, Func<(bool Ok, int X, int Y)> readTarget, out int sentX, out int sentY)
+    {
+        sentX = 0;
+        sentY = 0;
+        var ep = _remoteEndPoint;
+        if (_disposed || ep == null) return false;
+        lock (_sendGate)
+        {
+            if (_disposed) return false;
+            var (ok, x, y) = readTarget();
+            if (!ok) return false;
+            sentX = x;
+            sentY = y;
+            return SendLocked(ep, type, x, y);
+        }
+    }
 
-            BinaryPrimitives.WriteInt32BigEndian(_sendPlain.AsSpan(0, 4), x);
-            BinaryPrimitives.WriteInt32BigEndian(_sendPlain.AsSpan(4, 4), y);
+    private bool SendLocked(IPEndPoint ep, KvmUdpMousePacketType type, int x, int y)
+    {
+        var seq = Interlocked.Increment(ref _sendSeq);
+        if (type == KvmUdpMousePacketType.MouseMove)
+            Volatile.Write(ref _lastAssignedMoveSeq, seq);
+        BinaryPrimitives.WriteUInt32BigEndian(_sendBuf.AsSpan(0, 4), Magic);
+        _sendBuf[4] = (byte)type;
+        BinaryPrimitives.WriteInt64BigEndian(_sendBuf.AsSpan(5, 8), seq);
 
-            _sendAes.Encrypt(
-                _sendNonce,
-                _sendPlain,
-                _sendBuf.AsSpan(29, 8),
-                _sendBuf.AsSpan(13, TagBytes),
-                _sendAad);
+        Buffer.BlockCopy(_sendNoncePrefix, 0, _sendNonce, 0, 4);
+        BinaryPrimitives.WriteInt64BigEndian(_sendNonce.AsSpan(4, 8), seq);
+        Buffer.BlockCopy(_sendBuf, 0, _sendAad, 0, 13);
 
-            try
-            {
-                _socket.SendTo(_sendBuf, 0, DatagramSize, SocketFlags.None, ep);
-                Interlocked.Increment(ref _sentPackets);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                if (Interlocked.Exchange(ref _sendErrorLogged, 1) == 0)
-                    Log.Warn($"原生键鼠 UDP 发送失败 ({ep}): {ex.Message}");
-                return false;
-            }
+        BinaryPrimitives.WriteInt32BigEndian(_sendPlain.AsSpan(0, 4), x);
+        BinaryPrimitives.WriteInt32BigEndian(_sendPlain.AsSpan(4, 4), y);
+
+        _sendAes.Encrypt(
+            _sendNonce,
+            _sendPlain,
+            _sendBuf.AsSpan(29, 8),
+            _sendBuf.AsSpan(13, TagBytes),
+            _sendAad);
+
+        try
+        {
+            _socket.SendTo(_sendBuf, 0, DatagramSize, SocketFlags.None, ep);
+            Interlocked.Increment(ref _sentPackets);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (Interlocked.Exchange(ref _sendErrorLogged, 1) == 0)
+                Log.Warn($"原生键鼠 UDP 发送失败 ({ep}): {ex.Message}");
+            return false;
         }
     }
 
     /// <summary>同步阻塞接收并验证下一条有效 UDP 鼠标帧（乱序旧包与伪造篡改包自动丢弃）。</summary>
-    /// <param name="type">解包后的帧类型。</param>
-    /// <param name="x">目标 X 坐标。</param>
-    /// <param name="y">目标 Y 坐标。</param>
-    /// <param name="source">对端来源地址与端口。</param>
-    public bool TryReceiveBlocking(out KvmUdpMousePacketType type, out int x, out int y, out IPEndPoint source)
+    public bool TryReceiveBlocking(out KvmUdpMousePacketType type, out int x, out int y, out IPEndPoint source) =>
+        TryReceiveBlocking(out type, out x, out y, out source, out _);
+
+    /// <summary>同步阻塞接收并验证下一条有效 UDP 鼠标帧，同时返回低 32 位单调序号。</summary>
+    public bool TryReceiveBlocking(out KvmUdpMousePacketType type, out int x, out int y, out IPEndPoint source, out uint seq)
     {
         type = default;
         x = 0;
         y = 0;
+        seq = 0;
         EndPoint from = new IPEndPoint(IPAddress.Any, 0);
         var n = _socket.ReceiveFrom(_recvBuf, 0, _recvBuf.Length, SocketFlags.None, ref from);
         source = (IPEndPoint)from;
-        return DecodeAndValidate(n, out type, out x, out y);
+        return DecodeAndValidate(n, out type, out x, out y, out seq);
     }
 
     /// <summary>非阻塞读取内核接收缓冲区中已就绪的下一条 UDP 鼠标帧，用于 Wi-Fi 突发到达时即时合并到最新坐标。</summary>
-    public bool TryReceiveNonBlocking(out KvmUdpMousePacketType type, out int x, out int y, out IPEndPoint source)
+    public bool TryReceiveNonBlocking(out KvmUdpMousePacketType type, out int x, out int y, out IPEndPoint source) =>
+        TryReceiveNonBlocking(out type, out x, out y, out source, out _);
+
+    /// <summary>非阻塞读取下一条就绪 UDP 鼠标帧，同时返回低 32 位单调序号。</summary>
+    public bool TryReceiveNonBlocking(out KvmUdpMousePacketType type, out int x, out int y, out IPEndPoint source, out uint seq)
     {
         type = default;
         x = 0;
         y = 0;
+        seq = 0;
         source = null!;
         if (_disposed || _socket.Available < DatagramSize) return false;
         EndPoint from = new IPEndPoint(IPAddress.Any, 0);
         var n = _socket.ReceiveFrom(_recvBuf, 0, _recvBuf.Length, SocketFlags.None, ref from);
         source = (IPEndPoint)from;
-        return DecodeAndValidate(n, out type, out x, out y);
+        return DecodeAndValidate(n, out type, out x, out y, out seq);
     }
 
-    private bool DecodeAndValidate(int n, out KvmUdpMousePacketType type, out int x, out int y)
+    private bool DecodeAndValidate(int n, out KvmUdpMousePacketType type, out int x, out int y, out uint seq32)
     {
         type = default;
         x = 0;
         y = 0;
+        seq32 = 0;
         if (n != DatagramSize) return false;
         if (BinaryPrimitives.ReadUInt32BigEndian(_recvBuf.AsSpan(0, 4)) != Magic) return false;
 
@@ -269,6 +308,7 @@ public sealed class KvmUdpMouseChannel : IDisposable
         type = pktType;
         x = BinaryPrimitives.ReadInt32BigEndian(_recvPlain.AsSpan(0, 4));
         y = BinaryPrimitives.ReadInt32BigEndian(_recvPlain.AsSpan(4, 4));
+        seq32 = unchecked((uint)seq);
         return true;
     }
 
@@ -371,6 +411,11 @@ public sealed class KvmSecureChannel : IDisposable
                 socket.NoDelay = true;
                 socket.SendBufferSize = 262144;
                 socket.ReceiveBufferSize = 262144;
+                // 开启内核级 TCP KeepAlive（5s 空闲探测、每 2s 重试 3 次），防止睡眠唤醒后出现永久半开僵尸连接
+                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                try { socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 5); } catch { }
+                try { socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 2); } catch { }
+                try { socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3); } catch { }
             }
         }
         catch { }
@@ -534,7 +579,46 @@ public sealed class KvmSecureChannel : IDisposable
         return new KvmFrame(type, plaintext);
     }
 
+    /// <summary>同步阻塞接收并认证解密下一条协议消息（供专用高优 TCP 接收线程使用，消除 ThreadPool 切换与乱序抖动）。</summary>
+    public KvmFrame? ReceiveSync()
+    {
+        if (!ReadExactOrEofSync(_stream, _recvHeaderBuf)) return null;
+        var bodyLen = BinaryPrimitives.ReadInt32BigEndian(_recvHeaderBuf);
+        if (bodyLen < 1 + TagBytes || bodyLen > 1 + TagBytes + MaxPayloadBytes)
+            throw new InvalidDataException($"加密帧长度非法: {bodyLen}");
+
+        var body = new byte[bodyLen];
+        if (!ReadExactOrEofSync(_stream, body)) return null;
+
+        var type = (KvmPacketType)body[0];
+        var seq = Interlocked.Increment(ref _recvSeq);
+        Buffer.BlockCopy(_recvNoncePrefix, 0, _recvNonceBuf, 0, 4);
+        BinaryPrimitives.WriteInt64BigEndian(_recvNonceBuf.AsSpan(4, 8), seq);
+        _recvAadBuf[0] = (byte)type;
+        BinaryPrimitives.WriteInt64BigEndian(_recvAadBuf.AsSpan(1, 8), seq);
+
+        var tag = body.AsSpan(1, TagBytes);
+        var ciphertext = body.AsSpan(1 + TagBytes);
+        var plaintext = new byte[ciphertext.Length];
+        _recvAes.Decrypt(_recvNonceBuf, ciphertext, tag, plaintext, _recvAadBuf);
+        return new KvmFrame(type, plaintext);
+    }
+
+    private static bool ReadExactOrEofSync(Stream stream, byte[] buffer)
+    {
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var n = stream.Read(buffer, total, buffer.Length - total);
+            if (n == 0) return false;
+            total += n;
+        }
+        return true;
+    }
+
     // ------------------------------------------------------------------ 载荷编解码
+
+    public const int MouseMoveSyncPayloadBytes = 12;
 
     public static byte[] EncodeIntPair(int a, int b)
     {
@@ -552,6 +636,31 @@ public sealed class KvmSecureChannel : IDisposable
 
     public static (int A, int B) DecodeIntPair(ReadOnlySpan<byte> data) =>
         (BinaryPrimitives.ReadInt32BigEndian(data[..4]), BinaryPrimitives.ReadInt32BigEndian(data.Slice(4, 4)));
+
+    /// <summary>向后兼容的点击前同步坐标编码：前 8 字节保持 (x, y) 供旧端 DecodeIntPair 读取，后 4 字节追加最新已发 UDP MouseMove 序号。</summary>
+    public static byte[] EncodeMouseMoveWithSync(int x, int y, uint syncUdpSeq)
+    {
+        var buf = new byte[MouseMoveSyncPayloadBytes];
+        WriteMouseMoveWithSync(buf, x, y, syncUdpSeq);
+        return buf;
+    }
+
+    public static void WriteMouseMoveWithSync(Span<byte> buf, int x, int y, uint syncUdpSeq)
+    {
+        BinaryPrimitives.WriteInt32BigEndian(buf[..4], x);
+        BinaryPrimitives.WriteInt32BigEndian(buf.Slice(4, 4), y);
+        BinaryPrimitives.WriteUInt32BigEndian(buf.Slice(8, 4), syncUdpSeq);
+    }
+
+    /// <summary>解码 TCP MouseMove：兼容旧端 8 字节载荷（HasSyncSeq=false）与新端 12 字节带 UDP syncSeq 载荷。</summary>
+    public static (int X, int Y, bool HasSyncSeq, uint SyncUdpSeq) DecodeMouseMoveSync(ReadOnlySpan<byte> data)
+    {
+        var x = BinaryPrimitives.ReadInt32BigEndian(data[..4]);
+        var y = BinaryPrimitives.ReadInt32BigEndian(data.Slice(4, 4));
+        if (data.Length >= MouseMoveSyncPayloadBytes)
+            return (x, y, true, BinaryPrimitives.ReadUInt32BigEndian(data.Slice(8, 4)));
+        return (x, y, false, 0);
+    }
 
     public static byte[] EncodeKey(KvmKeyPacket key)
     {
@@ -727,6 +836,12 @@ public sealed class KvmSecureChannel : IDisposable
             total += n;
         }
         return true;
+    }
+
+    /// <summary>立即中断底层流以唤醒阻塞中的 ReceiveAsync/SendAsync（不释放锁与加密器，由会话退出后统一 Dispose）。</summary>
+    public void Abort()
+    {
+        try { _stream.Dispose(); } catch { }
     }
 
     public void Dispose()

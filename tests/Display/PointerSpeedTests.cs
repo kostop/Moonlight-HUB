@@ -25,6 +25,38 @@ internal static class PointerSpeedTests
         tests.Add(("强制跳回忽略本机名称大小写", () => Expect("qingxian", "jump from \"qingxian\" to \"desktop-lin\" at 1000,600", null)));
         tests.Add(("热重载后仅凭修饰键路由日志也能恢复远端屏幕", () => Expect(null, "INFO: modifier route target=\"qingxian\" down=1 id=0xefe3 scan=0x01d mask=0x2002", "qingxian")));
         tests.Add(("本机修饰键路由日志恢复本机屏幕", () => Expect("qingxian", "INFO: modifier route target=\"Desktop-Lin\" down=1 id=0xefe9 scan=0x038 mask=0x2004", null)));
+        tests.Add(("分屏鼠标速度矩形包含与跨屏立即唤醒判定正确", MonitorCrossingWakeDecision));
+    }
+
+    private static void MonitorCrossingWakeDecision()
+    {
+        // 主屏 2560x1440 [0, 2560) x [0, 1440)
+        Program.Assert(PointerSpeedManager.IsPointInsideRect(0, 0, 0, 0, 2560, 1440), "左上角应在矩形内");
+        Program.Assert(PointerSpeedManager.IsPointInsideRect(2559, 1439, 0, 0, 2560, 1440), "右下内像素应在矩形内");
+        Program.Assert(!PointerSpeedManager.IsPointInsideRect(2560, 100, 0, 0, 2560, 1440), "右边界外侧应判定离开");
+        Program.Assert(!PointerSpeedManager.IsPointInsideRect(500, 1440, 0, 0, 2560, 1440), "下边界外侧应判定离开");
+
+        // 停留在同一显示器内不唤醒
+        Program.Assert(!PointerSpeedManager.ShouldWakeForMonitorCrossing(true, false, true, 1200, 800, 0, 0, 2560, 1440),
+            "同屏内移动不应唤醒切速线程");
+        // 跨入平板虚拟副屏 (288,1440) 立即唤醒
+        Program.Assert(PointerSpeedManager.ShouldWakeForMonitorCrossing(true, false, true, 288, 1440, 0, 0, 2560, 1440),
+            "跨出主屏边界应立即唤醒切速线程");
+        // 禁用、对端控制中或尚未缓存矩形时不唤醒
+        Program.Assert(!PointerSpeedManager.ShouldWakeForMonitorCrossing(false, false, true, 288, 1440, 0, 0, 2560, 1440),
+            "禁用自动切速时不应唤醒");
+        Program.Assert(!PointerSpeedManager.ShouldWakeForMonitorCrossing(true, true, true, 288, 1440, 0, 0, 2560, 1440),
+            "远端控制中不应唤醒");
+        Program.Assert(!PointerSpeedManager.ShouldWakeForMonitorCrossing(true, false, false, 288, 1440, 0, 0, 2560, 1440),
+            "无缓存矩形时不应唤醒");
+
+        // 坐标无损打包/解包（含左侧/上方负坐标副屏与边界值）
+        foreach (var (tx, ty) in new[] { (0, 0), (288, 1440), (-2560, -1440), (-1, -1), (int.MinValue, int.MaxValue), (int.MaxValue, int.MinValue) })
+        {
+            var packed = PointerSpeedManager.PackPoint(tx, ty);
+            var (ux, uy) = PointerSpeedManager.UnpackPoint(packed);
+            Program.Assert(ux == tx && uy == ty, $"坐标打包解包不一致: ({tx},{ty}) -> ({ux},{uy})");
+        }
     }
 
     /// <param name="before">处理日志前正在控制的远端屏幕。</param>

@@ -25,7 +25,7 @@ public sealed class IddVirtualDisplayBackend : IVirtualDisplayBackend
     /// <summary>已知开源/通用 IddCx 虚拟屏驱动的硬件 ID 特征。</summary>
     internal static readonly (string HardwareIdPrefix, string DriverTitle, string MonitorToken)[] KnownDrivers =
     [
-        (@"Root\MttVDD", "内置开源虚拟屏驱动 (MttVDD)", "MTTVDD"),
+        (@"Root\MttVDD", "内置开源虚拟屏驱动 (MttVDD)", "MTT1337"),
         (@"Root\SudoVDA", "SudoVDA 虚拟屏驱动 (IddCx)", "SUDVDA"),
         (@"Root\IddSampleDriver", "IddSampleDriver (IddCx)", "LNX0000"),
     ];
@@ -136,17 +136,40 @@ public sealed class IddVirtualDisplayBackend : IVirtualDisplayBackend
         ApplyCountLive(0);
     }
 
-    /// <summary>直接将虚拟屏数量调整为 <paramref name="count"/>（优先经命名管道瞬时生效，无须重启设备）。</summary>
+    /// <summary>读取 vdd_settings.xml 当前登记的虚拟屏数量，失败返回 null。</summary>
+    /// <param name="configPath">vdd_settings.xml 路径。</param>
+    internal static int? ReadMonitorCount(string configPath)
+    {
+        try
+        {
+            var doc = XDocument.Load(configPath);
+            var text = doc.Descendants("count").FirstOrDefault()?.Value.Trim();
+            return int.TryParse(text, out var v) ? v : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>直接将虚拟屏数量调整为 <paramref name="count"/>；数量已一致且系统已枚举出目标数时跳过适配器重启。</summary>
     /// <param name="count">期望虚拟屏数量（0..8）。</param>
     public bool SetDisplayCount(int count)
     {
         var clamped = Math.Clamp(count, 0, 8);
         var configPath = EnsureConfigExists();
-        SetMonitorCount(configPath, clamped);
+        var previous = ReadMonitorCount(configPath);
+        if (previous != clamped) SetMonitorCount(configPath, clamped);
+        if (previous == clamped && OperatingSystem.IsWindows())
+        {
+            try
+            {
+                if (DisplayManager.Enumerate().Count(d => d.IsOpenIddVirtual) == clamped)
+                    return true;
+            }
+            catch { }
+        }
         return ApplyCountLive(clamped);
     }
 
-    /// <summary>确保 vdd_settings.xml 中包含指定分辨率和刷新率，并在变更后热重载驱动。</summary>
+    /// <summary>确保 vdd_settings.xml 中包含指定分辨率和刷新率，并在变更后通过 pnputil 重启适配器生效。</summary>
     /// <param name="width">目标宽度。</param>
     /// <param name="height">目标高度。</param>
     /// <param name="refreshRate">目标刷新率。</param>
@@ -156,9 +179,8 @@ public sealed class IddVirtualDisplayBackend : IVirtualDisplayBackend
         var changed = UpsertResolutionInXml(configPath, width, height, refreshRate);
         if (changed)
         {
-            if (!TrySendPipeCommand("RELOAD_DRIVER"))
-                RestartAdapterIfPresent();
-            return (true, $"已将 {width}×{height}@{refreshRate}Hz 写入内置虚拟屏配置并热重载");
+            RestartAdapterIfPresent();
+            return (true, $"已将 {width}×{height}@{refreshRate}Hz 写入内置虚拟屏配置并重启适配器生效");
         }
         return (true, $"内置虚拟屏配置已包含 {width}×{height}@{refreshRate}Hz");
     }
@@ -361,14 +383,17 @@ public sealed class IddVirtualDisplayBackend : IVirtualDisplayBackend
                     "<vdd_settings><monitors><count>0</count></monitors><gpu><friendlyname>default</friendlyname></gpu>"
                     + "<global><g_refresh_rate>60</g_refresh_rate><g_refresh_rate>90</g_refresh_rate><g_refresh_rate>120</g_refresh_rate><g_refresh_rate>144</g_refresh_rate></global>"
                     + "<resolutions><resolution><width>2000</width><height>1200</height><refresh_rate>60</refresh_rate></resolution>"
-                    + "<resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution></resolutions></vdd_settings>");
+                    + "<resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution></resolutions>"
+                    + "<options><CustomEdid>false</CustomEdid><PreventSpoof>false</PreventSpoof><EdidCeaOverride>false</EdidCeaOverride>"
+                    + "<HardwareCursor>true</HardwareCursor><SDR10bit>false</SDR10bit><HDRPlus>false</HDRPlus><logging>false</logging><debuglogging>false</debuglogging></options></vdd_settings>");
         }
         return PrimaryConfigPath;
     }
 
     private bool ApplyCountLive(int count)
     {
-        if (TrySendPipeCommand($"SETDISPLAYCOUNT {count}")) return true;
+        // MttVDD 管道命令 SETDISPLAYCOUNT / RELOAD_DRIVER 内部重启会触发 WUDFx02000.dll+0xAA49 空句柄崩溃 (0xC0000005)；
+        // 统一改为写 XML 后执行 pnputil /restart-device（实测 0 崩溃、免重启即时生效）。
         RestartAdapterIfPresent();
         return true;
     }

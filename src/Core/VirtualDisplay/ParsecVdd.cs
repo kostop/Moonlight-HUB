@@ -148,8 +148,12 @@ public sealed unsafe class ParsecVdd : IDisposable, IVddDriver
         Unknown,
     }
 
+    public const string PendingRebootMessage = "虚拟副屏驱动需要重启电脑恢复（系统待重启），重启后将自动启用主屏 + 1 副屏";
+
     public sealed record DeviceState(DeviceHealth Health, string InstanceId, uint Status, uint Problem, string? MatchedHardwareId = null)
     {
+        public bool NeedsReboot => (Status & NativeMethods.DN_NEED_RESTART) != 0;
+
         public bool Verified => Health is DeviceHealth.Ok or DeviceHealth.Problem or DeviceHealth.Disabled &&
             string.Equals(MatchedHardwareId, HardwareId, StringComparison.OrdinalIgnoreCase) &&
             !string.IsNullOrWhiteSpace(InstanceId) && !InstanceId.Contains('"') &&
@@ -160,8 +164,9 @@ public sealed unsafe class ParsecVdd : IDisposable, IVddDriver
         {
             DeviceHealth.Unknown => "无法确认 Parsec 设备身份",
             DeviceHealth.Missing => "驱动未安装",
-            DeviceHealth.Ok => "设备正常",
+            DeviceHealth.Ok => NeedsReboot ? PendingRebootMessage : "设备正常",
             DeviceHealth.Disabled => "设备已被禁用",
+            _ when NeedsReboot => PendingRebootMessage,
             _ => Problem switch
             {
                 NativeMethods.CM_PROB_FAILED_POST_START => "设备异常 (代码 43，驱动进程曾停止响应)",
@@ -273,6 +278,7 @@ public sealed unsafe class ParsecVdd : IDisposable, IVddDriver
         1058 => "设备已禁用，未执行自动重启",
         1167 => "Parsec 设备未连接 (1167)，已暂停自动重启",
         1168 => "无法确认 Parsec 设备身份，已停止操作",
+        3010 => PendingRebootMessage,
         _ => $"重启 Parsec 适配器失败，退出码 {code}"
     }, code);
 

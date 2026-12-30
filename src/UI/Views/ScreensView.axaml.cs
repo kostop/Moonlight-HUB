@@ -13,7 +13,6 @@ public partial class ScreensView : UserControl, IRefreshable
 {
     private readonly MainWindow _window;
     private readonly DisplaysView _displaysView;
-    private bool _loading;
     private DateTime _lastProbeUtc = DateTime.MinValue;
     private List<DisplayInfo> _virtuals = [];
     private string _virtualSig = string.Empty;
@@ -77,73 +76,33 @@ public partial class ScreensView : UserControl, IRefreshable
 
     private void RefreshVirtualTab()
     {
-        _loading = true;
-        try
-        {
-            var strategy = Hub.Settings.VirtualDisplayBackend.ToString();
-            foreach (var item in BackendCombo.Items.OfType<ComboBoxItem>())
-            {
-                if (string.Equals(item.Tag?.ToString(), strategy, StringComparison.OrdinalIgnoreCase))
-                {
-                    BackendCombo.SelectedItem = item;
-                    break;
-                }
-            }
-            AutoFallbackBox.IsChecked = Hub.Settings.AutoFallbackToPhysical;
-        }
-        finally { _loading = false; }
-
         if ((DateTime.UtcNow - _lastProbeUtc) > TimeSpan.FromSeconds(2))
         {
             _lastProbeUtc = DateTime.UtcNow;
             var summary = Hub.VirtualDisplays.CurrentSummary();
-            var all = Hub.VirtualDisplays.ProbeAll();
             var usable = Hub.VirtualDisplays.HasUsableVirtualDriver;
 
             BackendSummary.Text = $"{summary.DisplayName} · {summary.Summary}";
             AddVirtualBtn.IsEnabled = usable;
             RemoveAllBtn.IsEnabled = usable;
 
-            FallbackBanner.IsVisible = !usable && Hub.Settings.VirtualDisplayBackend != VirtualDisplayBackendKind.PhysicalOnly;
+            FallbackBanner.IsVisible = !usable;
             if (FallbackBanner.IsVisible)
             {
-                BannerTitle.Text = summary.Health == VirtualDisplayBackendHealth.Disabled
-                    ? "虚拟屏驱动已禁用（Hub 已保持物理屏可用）"
-                    : "未检测到可用的虚拟屏驱动（Hub 已保持物理屏可用）";
-                BannerBody.Text = summary.Summary;
-                BannerRepairBtn.IsVisible = summary.CanRepair;
-                BannerInstallBtn.IsVisible = summary.CanInstall;
-            }
-
-            BackendsList.Children.Clear();
-            foreach (var b in all)
-            {
-                var backendKind = b.Kind;
-                var tone = b.IsUsable ? "ok" : b.Health == VirtualDisplayBackendHealth.Missing ? "muted" : "warn";
-                var pillText = b.Health switch
+                if (summary.NeedsReboot)
                 {
-                    VirtualDisplayBackendHealth.Ready => "就绪",
-                    VirtualDisplayBackendHealth.Available => "可用",
-                    VirtualDisplayBackendHealth.Disabled => "已禁用",
-                    VirtualDisplayBackendHealth.Missing => "未安装",
-                    _ => "异常"
-                };
-                var row = new DockPanel();
-                var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-                if (b.CanInstall)
-                {
-                    var installBtn = Ui.B("一键安装", (_, _) => InstallSpecificBackend(backendKind), "PrimaryButton");
-                    installBtn.Padding = new Thickness(10, 4);
-                    right.Children.Add(installBtn);
+                    BannerTitle.Text = "虚拟副屏驱动需要重启电脑恢复";
+                    BannerBody.Text = "系统待重启，重启后将自动启用主屏 + 1 副屏。";
                 }
-                right.Children.Add(Ui.Pill(pillText, tone));
-                DockPanel.SetDock(right, Dock.Right);
-                row.Children.Add(right);
-                var left = new StackPanel();
-                left.Children.Add(new TextBlock { Text = b.DisplayName, FontWeight = FontWeight.SemiBold });
-                left.Children.Add(Ui.T(b.Summary, "Muted"));
-                row.Children.Add(left);
-                BackendsList.Children.Add(Ui.Card(row, sub: true));
+                else
+                {
+                    BannerTitle.Text = summary.Health == VirtualDisplayBackendHealth.Disabled
+                        ? "虚拟副屏驱动已被禁用"
+                        : "虚拟副屏驱动尚未就绪";
+                    BannerBody.Text = summary.Summary;
+                }
+                BannerRepairBtn.IsVisible = !summary.NeedsReboot && summary.CanRepair;
+                BannerInstallBtn.IsVisible = !summary.NeedsReboot && summary.CanInstall;
             }
 
             try { _virtuals = DisplayManager.Enumerate().Where(d => d.IsVirtual).OrderBy(d => d.ParsecSlot).ToList(); }
@@ -163,9 +122,12 @@ public partial class ScreensView : UserControl, IRefreshable
 
         if (_virtuals.Count == 0)
         {
-            var hint = Hub.VirtualDisplays.HasUsableVirtualDriver
-                ? "当前没有已创建的虚拟屏，可在「投屏方案」选择扩展方案或点击上方「添加虚拟屏」。"
-                : "当前运行在物理屏直出模式；不需要虚拟屏也可正常投屏和键鼠互通。";
+            var summary = Hub.VirtualDisplays.CurrentSummary();
+            var hint = summary.NeedsReboot
+                ? ParsecVdd.PendingRebootMessage
+                : Hub.VirtualDisplays.HasUsableVirtualDriver
+                    ? "当前没有已创建的虚拟屏，连上平板后将自动启用副屏，也可点击上方「添加虚拟屏」。"
+                    : "虚拟副屏驱动恢复后，连上平板将自动启用主屏 + 1 副屏。";
             VirtualDisplaysList.Children.Add(Ui.Card(Ui.T(hint, "Muted"), sub: true));
             return;
         }
@@ -173,15 +135,21 @@ public partial class ScreensView : UserControl, IRefreshable
         foreach (var d in _virtuals)
         {
             var dock = new DockPanel();
-            if (d.IsParsec)
+            if (d.IsVirtual)
             {
                 var slot = d.ParsecSlot;
+                var isOpenIdd = d.IsOpenIddVirtual;
                 var removeBtn = Ui.B("移除", (_, _) =>
                 {
                     Ui.RunAsync(_window, () => Task.Run(() =>
                     {
-                        Hub.Vdd.Open();
-                        Hub.Vdd.RemoveDisplay(slot);
+                        if (isOpenIdd && Hub.VirtualDisplays.GetBackend(VirtualDisplayBackendKind.OpenIdd) is { } idd)
+                            idd.RemoveDisplay(slot);
+                        else
+                        {
+                            Hub.Vdd.Open();
+                            Hub.Vdd.RemoveDisplay(slot);
+                        }
                         InvalidateVirtual();
                     }));
                 }, "DangerButton");
@@ -196,7 +164,7 @@ public partial class ScreensView : UserControl, IRefreshable
             if (d.Primary) head.Children.Add(Ui.Pill("主屏", "accent"));
             info.Children.Add(head);
             info.Children.Add(Ui.T($"{d.GdiName} · {d.ModeText} · 位置 {d.PositionText}", "Muted"));
-            if (d.IsParsec && d.IsReady) info.Children.Add(BuildDpiRow(d.ParsecSlot, d));
+            if (d.IsVirtual && d.IsReady) info.Children.Add(BuildDpiRow(d.ParsecSlot, d));
             dock.Children.Add(info);
             VirtualDisplaysList.Children.Add(Ui.Card(dock, sub: true));
         }
@@ -224,6 +192,26 @@ public partial class ScreensView : UserControl, IRefreshable
 
     private void RebuildModesList()
     {
+        if (Hub.Engine.UsesOpenIdd && Hub.VirtualDisplays.GetBackend(VirtualDisplayBackendKind.OpenIdd) is IddVirtualDisplayBackend idd)
+        {
+            var iddModes = idd.ReadModes();
+            var iddSig = "idd|" + string.Join("|", iddModes.Select(m => $"{m.Width}x{m.Height}@{m.Hz}"));
+            if (iddSig == _modesSig) return;
+            _modesSig = iddSig;
+            ModesPanel.Children.Clear();
+            if (iddModes.Count == 0)
+            {
+                ModesPanel.Children.Add(Ui.T("尚未在 vdd_settings.xml 中登记自定义模式。", "Muted"));
+                return;
+            }
+            foreach (var m in iddModes)
+            {
+                ModesPanel.Children.Add(Ui.Card(
+                    Ui.Row(Ui.Pill("MttVDD", "ok"), new TextBlock { Text = $"{m.Width}×{m.Height}（全局 60/90/120/144/165/240Hz）", VerticalAlignment = VerticalAlignment.Center }),
+                    sub: true));
+            }
+            return;
+        }
         var modes = ParsecModes.Read();
         var sig = string.Join("|", modes.Select(m => $"{m.Index}:{m}"));
         if (sig == _modesSig) return;
@@ -263,36 +251,6 @@ public partial class ScreensView : UserControl, IRefreshable
         _virtualSig = string.Empty;
         _modesSig = string.Empty;
         Refresh();
-    }
-
-    private void BackendCombo_Changed(object? sender, SelectionChangedEventArgs e)
-    {
-        if (_loading || BackendCombo.SelectedItem is not ComboBoxItem item) return;
-        if (Enum.TryParse<VirtualDisplayBackendKind>(item.Tag?.ToString(), out var kind))
-        {
-            Hub.Settings.VirtualDisplayBackend = kind;
-            Hub.Settings.Save();
-            InvalidateVirtual();
-        }
-    }
-
-    private void AutoFallback_Click(object? sender, RoutedEventArgs e)
-    {
-        if (_loading) return;
-        Hub.Settings.AutoFallbackToPhysical = AutoFallbackBox.IsChecked == true;
-        Hub.Settings.Save();
-    }
-
-    private void UsePhysical_Click(object? sender, RoutedEventArgs e)
-    {
-        Hub.Settings.VirtualDisplayBackend = VirtualDisplayBackendKind.PhysicalOnly;
-        Hub.Settings.Save();
-        Ui.RunAsync(_window, async () =>
-        {
-            var r = await Hub.Engine.ApplyPhysicalFallbackAsync("已手动选择物理屏直出").ConfigureAwait(false);
-            _window.Toast("画面模式", r.Summary, !r.Success);
-            Dispatcher.UIThread.Post(InvalidateVirtual);
-        });
     }
 
     private void RepairDriver_Click(object? sender, RoutedEventArgs e)
@@ -368,10 +326,18 @@ public partial class ScreensView : UserControl, IRefreshable
         }
         Ui.RunAsync(_window, async () =>
         {
-            var (ok, msg) = ParsecModes.EnsureRegistered(w, h, hz);
-            if (!ok) throw new InvalidOperationException(msg);
+            if (Hub.Engine.UsesOpenIdd && Hub.VirtualDisplays.GetBackend(VirtualDisplayBackendKind.OpenIdd) is IddVirtualDisplayBackend idd)
+            {
+                var (ok, msg) = await Task.Run(() => idd.EnsureResolutionMode(w, h, hz)).ConfigureAwait(false);
+                if (!ok) throw new InvalidOperationException(msg);
+                _window.Toast("自定义模式", msg);
+                Dispatcher.UIThread.Post(InvalidateVirtual);
+                return;
+            }
+            var (pOk, pMsg) = ParsecModes.EnsureRegistered(w, h, hz);
+            if (!pOk) throw new InvalidOperationException(pMsg);
             var note = await Hub.Engine.RefreshModesAsync("添加了自定义模式").ConfigureAwait(false);
-            _window.Toast("自定义模式", $"{msg}。{note}");
+            _window.Toast("自定义模式", $"{pMsg}。{note}");
             Dispatcher.UIThread.Post(InvalidateVirtual);
         });
     }
@@ -381,7 +347,9 @@ public partial class ScreensView : UserControl, IRefreshable
     private void RefreshProfilesTab()
     {
         var activeId = Hub.ActiveProfile?.Id ?? string.Empty;
-        var sig = activeId + "|" + string.Join("|", Hub.Settings.Profiles.Select(p => $"{p.Id}:{p.Name}:{p.ModeText}"));
+        var sig = activeId + "|" + string.Join("|", Hub.Settings.Profiles.Select(p =>
+            $"{p.Id}:{p.Name}:{p.ModeText}:{p.AutoMatchClientResolution}:" +
+            string.Join(",", p.VirtualDisplays.Select(v => v.ModeText))));
         if (sig == _profilesSig) return;
         _profilesSig = sig;
 
@@ -414,6 +382,12 @@ public partial class ScreensView : UserControl, IRefreshable
                 new TextBlock { Text = p.Name, FontWeight = FontWeight.SemiBold, FontSize = 15, VerticalAlignment = VerticalAlignment.Center });
             if (isCurrent) head.Children.Add(Ui.Pill("当前生效", "accent"));
             head.Children.Add(Ui.Pill(p.ModeText, "muted"));
+            if (p.VirtualCount > 0 && p.VirtualDisplays.FirstOrDefault() is { } firstVd)
+            {
+                head.Children.Add(Ui.Pill(firstVd.ModeText, "muted"));
+                if (p.AutoMatchClientResolution && p.Mode != ProfileMode.Clone)
+                    head.Children.Add(Ui.Pill("跟随客户端分辨率", "warn"));
+            }
             info.Children.Add(head);
             if (!string.IsNullOrWhiteSpace(p.Description))
                 info.Children.Add(Ui.T(p.Description, "Muted"));
@@ -444,6 +418,7 @@ public partial class ScreensView : UserControl, IRefreshable
 
     private async Task EditProfileAsync(Profile profile)
     {
+        var wasActive = profile.Id == Hub.ActiveProfile?.Id;
         var dlg = new ProfileEditorWindow(profile.Clone(), Hub.Settings);
         await dlg.ShowDialog(_window);
         if (!dlg.Accepted) return;
@@ -453,6 +428,7 @@ public partial class ScreensView : UserControl, IRefreshable
         Hub.Settings.Save();
         _profilesSig = string.Empty;
         RefreshProfilesTab();
+        if (wasActive) _window.Toast("投屏方案", $"已保存「{dlg.Result.Name}」，点击「重新应用」立即生效");
     }
 
     private async void NewProfile_Click(object? sender, RoutedEventArgs e)

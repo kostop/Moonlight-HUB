@@ -13,7 +13,13 @@ public sealed class Watchdog : IDisposable
     private readonly HubState _state;
     private readonly ParsecVdd _vdd;
     private readonly SunshineInstanceManager _instances;
+    // 6s DisconnectGraceDuration + 54s IdleDetachGrace = 60s (1 minute) after disconnect
+    internal static readonly TimeSpan IdleDetachGrace = TimeSpan.FromSeconds(54);
+    internal static readonly TimeSpan IdleDetachRetryCooldown = TimeSpan.FromMinutes(10);
+
     private readonly ProfileEngine _engine;
+    private readonly Func<int, bool>? _isIdleDetachSuppressed;
+    private readonly Func<int, int, string, bool>? _triggerIdleAutoStandby;
     private readonly DisplayReconnectState _displayReconnect;
     private readonly System.Threading.Timer _timer;
     private readonly object _gate = new();
@@ -33,13 +39,23 @@ public sealed class Watchdog : IDisposable
 
     private readonly bool _subscribed;
 
-    public Watchdog(HubSettings settings, HubState state, ParsecVdd vdd, SunshineInstanceManager instances, ProfileEngine engine, bool subscribeSystemEvents = true)
+    public Watchdog(
+        HubSettings settings,
+        HubState state,
+        ParsecVdd vdd,
+        SunshineInstanceManager instances,
+        ProfileEngine engine,
+        bool subscribeSystemEvents = true,
+        Func<int, bool>? isIdleDetachSuppressed = null,
+        Func<int, int, string, bool>? triggerIdleAutoStandby = null)
     {
         _settings = settings;
         _state = state;
         _vdd = vdd;
         _instances = instances;
         _engine = engine;
+        _isIdleDetachSuppressed = isIdleDetachSuppressed;
+        _triggerIdleAutoStandby = triggerIdleAutoStandby;
         _displayReconnect = new DisplayReconnectState(state.LastAppliedActiveIds);
         _timer = new System.Threading.Timer(_ => Tick(), null, Timeout.Infinite, Timeout.Infinite);
         if (!subscribeSystemEvents) return;
@@ -163,12 +179,12 @@ public sealed class Watchdog : IDisposable
         // 1) driver / keep-alive
         if (_engine.LastExplicitApplyUtc != default) _deferredStartup = null;
         var deferred = _deferredStartup;
-        if (!_engine.IsBusy && (_state.ExpectedVirtualDisplays > 0 || deferred != null))
+        if (!_engine.UsesOpenIdd && !_engine.IsBusy && (_state.ExpectedVirtualDisplays > 0 || deferred != null))
         {
             var driverNote = EnsureDriverAlive();
             if (driverNote != null) notes.Add(driverNote);
         }
-        CheckKeepAliveStalls(notes);
+        if (!_engine.UsesOpenIdd) CheckKeepAliveStalls(notes);
 
         pollInstances();
 
@@ -393,21 +409,32 @@ public sealed class Watchdog : IDisposable
                     }
                     continue;
                 }
-                // active while nobody streams: give Sunshine's own revert (3 s) and a fresh session a chance first
+                var suppressed = _isIdleDetachSuppressed?.Invoke(spec.InstanceId) == true;
+                if (suppressed)
+                {
+                    _activeSinceUtc.Remove(d.GdiName);
+                    continue;
+                }
+                // active while nobody streams: 6s DisconnectGraceDuration + 54s IdleDetachGrace = 60s (1 minute)
                 if (!_activeSinceUtc.ContainsKey(d.GdiName)) _activeSinceUtc[d.GdiName] = DateTime.UtcNow;
                 var activeFor = DateTime.UtcNow - _activeSinceUtc[d.GdiName];
                 var sinceStream = DateTime.UtcNow - _lastStreamingUtc.GetValueOrDefault(spec.InstanceId, DateTime.MinValue);
                 var sinceDetachFailure = DateTime.UtcNow - _detachFailedUtc.GetValueOrDefault(d.GdiName, DateTime.MinValue);
-                if (activeFor > TimeSpan.FromSeconds(20) && sinceStream > TimeSpan.FromSeconds(20) && sinceDetachFailure > TimeSpan.FromMinutes(10) && !settling && !_engine.IsBusy)
+                if (ShouldDetachIdleVirtualDisplay(activeFor, sinceStream, sinceDetachFailure, settling, _engine.IsBusy, suppressed))
                 {
-                    if (_engine.DetachIdleVirtualDisplay(d, "无客户端连接"))
+                    if (_triggerIdleAutoStandby != null)
+                    {
+                        if (_triggerIdleAutoStandby(spec.InstanceId, spec.Slot, "平板断开超过 1 分钟自动待机"))
+                            notes.Add($"虚拟屏 #{spec.Slot + 1} 自动待机");
+                    }
+                    else if (_engine.DetachIdleVirtualDisplay(d, "无客户端连接"))
                     {
                         notes.Add($"虚拟屏 #{spec.Slot + 1} 待机");
                         _detachFailedUtc.Remove(d.GdiName);
                     }
                     else
                     {
-                        // e.g. DISP_CHANGE_BADPARAM while Windows is mid-reconfiguration: do not hammer the API every 20 s
+                        // e.g. DISP_CHANGE_BADPARAM while Windows is mid-reconfiguration: do not hammer the API every 54 s
                         _detachFailedUtc[d.GdiName] = DateTime.UtcNow;
                         Log.Warn($"虚拟屏 #{spec.Slot + 1} 无法进入待机，10 分钟后再试");
                     }
@@ -417,7 +444,7 @@ public sealed class Watchdog : IDisposable
         }
 
         // 4e) driver mode table: re-plug virtual displays whose registered modes changed, once nobody streams them
-        if (profile.VirtualCount > 0 && (DateTime.UtcNow - _lastModeSyncUtc) > TimeSpan.FromSeconds(30) && !_engine.IsBusy)
+        if (!_engine.UsesOpenIdd && profile.VirtualCount > 0 && (DateTime.UtcNow - _lastModeSyncUtc) > TimeSpan.FromSeconds(30) && !_engine.IsBusy)
         {
             _lastModeSyncUtc = DateTime.UtcNow;
             foreach (var spec in profile.VirtualDisplays.Take(profile.VirtualCount))
@@ -479,7 +506,7 @@ public sealed class Watchdog : IDisposable
         }
 
         // 抓取目标漂移和布局复核也会请求重套方案，必须统一在最后一道入口判断驱动是否可用。
-        if (needRepair && _engine.Driver.CanApply(profile) && (!settling || urgentRepair) &&
+        if (needRepair && (_engine.UsesOpenIdd || _engine.Driver.CanApply(profile)) && (!settling || urgentRepair) &&
             (DateTime.UtcNow - _lastRepairUtc) > RepairInterval())
         {
             _lastRepairUtc = DateTime.UtcNow;
@@ -607,6 +634,21 @@ public sealed class Watchdog : IDisposable
 
     private readonly Dictionary<int, DateTime> _lastStreamingUtc = new();
     private readonly Dictionary<int, DateTime> _staleBusyLoggedUtc = new();
+
+    /// <summary>纯内存判定：空闲虚拟屏是否满足自动待机条件（供单元测试验证缩短超时与热切换抑制）。</summary>
+    internal static bool ShouldDetachIdleVirtualDisplay(
+        TimeSpan activeFor,
+        TimeSpan sinceStream,
+        TimeSpan sinceDetachFailure,
+        bool settling,
+        bool engineBusy,
+        bool isSuppressed)
+        => !isSuppressed
+            && !settling
+            && !engineBusy
+            && activeFor > IdleDetachGrace
+            && sinceStream > IdleDetachGrace
+            && sinceDetachFailure > IdleDetachRetryCooldown;
 
     /// <summary>记录一次“Sunshine 仍报忙碌但没有 RTSP 客户端”的异常，供现场排查。</summary>
     /// <param name="instanceId">Sunshine 实例编号。</param>

@@ -14,14 +14,13 @@
             <!-- 1. 桌面布局（复用统一画布与指针速度视图） -->
             <ContentControl x:Name="LayoutHost" IsVisible="True" />
 
-            <!-- 2. 驱动无关的虚拟屏面板 -->
+            <!-- 2. 虚拟副屏面板 -->
             <ScrollViewer x:Name="VirtualPanel" IsVisible="False" VerticalScrollBarVisibility="Auto">
                 <StackPanel>
-                    <!-- 温和状态横幅：无虚拟屏驱动或 Parsec 被禁用时不再报错轰炸 -->
+                    <!-- 状态提示横幅：驱动待重启或不可用时温和说明 -->
                     <Border x:Name="FallbackBanner" Classes="banner-warn" IsVisible="False">
                         <DockPanel>
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                <Button x:Name="BannerPhysicalBtn" Content="切为物理直出" Classes="primary" Click="UsePhysical_Click" />
                                 <Button x:Name="BannerRepairBtn" Content="启用 / 恢复驱动" Classes="ghost" Click="RepairDriver_Click" />
                                 <Button x:Name="BannerInstallBtn" Content="安装兼容驱动" Classes="ghost" Click="InstallDriver_Click" IsVisible="False" />
                             </StackPanel>
@@ -34,32 +33,16 @@
 
                     <!-- 虚拟屏引擎总览 -->
                     <Border Classes="card">
-                        <StackPanel>
-                            <DockPanel Margin="0,0,0,12">
-                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8">
-                                    <Button x:Name="AddVirtualBtn" Content="添加虚拟屏" Classes="primary" Click="AddVirtual_Click" />
-                                    <Button x:Name="RemoveAllBtn" Content="全部移除" Classes="danger" Click="RemoveAll_Click" />
-                                </StackPanel>
-                                <StackPanel>
-                                    <TextBlock Text="虚拟屏引擎" Classes="h2" />
-                                    <TextBlock x:Name="BackendSummary" Classes="muted" Margin="0,4,0,0" Text="正在检测虚拟屏后端…" />
-                                </StackPanel>
-                            </DockPanel>
-
-                            <Grid ColumnDefinitions="130,220,*" Margin="0,0,0,10">
-                                <TextBlock Text="驱动策略" Classes="muted" VerticalAlignment="Center" />
-                                <ComboBox x:Name="BackendCombo" Grid.Column="1" SelectionChanged="BackendCombo_Changed">
-                                    <ComboBoxItem Content="自动择优（推荐）" Tag="Auto" />
-                                    <ComboBoxItem Content="开源 IddCx 虚拟屏" Tag="OpenIdd" />
-                                    <ComboBoxItem Content="Parsec 兼容驱动" Tag="ParsecLegacy" />
-                                    <ComboBoxItem Content="仅物理屏直出" Tag="PhysicalOnly" />
-                                </ComboBox>
-                                <CheckBox x:Name="AutoFallbackBox" Grid.Column="2" Margin="14,0,0,0" VerticalAlignment="Center"
-                                          Content="无虚拟屏驱动时自动降级为物理主屏投屏" Click="AutoFallback_Click" />
-                            </Grid>
-
-                            <StackPanel x:Name="BackendsList" Spacing="6" />
-                        </StackPanel>
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <Button x:Name="AddVirtualBtn" Content="添加虚拟屏" Classes="primary" Click="AddVirtual_Click" />
+                                <Button x:Name="RemoveAllBtn" Content="全部移除" Classes="danger" Click="RemoveAll_Click" />
+                            </StackPanel>
+                            <StackPanel>
+                                <TextBlock Text="虚拟屏引擎" Classes="h2" />
+                                <TextBlock x:Name="BackendSummary" Classes="muted" Margin="0,4,0,0" Text="正在检测虚拟屏引擎…" />
+                            </StackPanel>
+                        </DockPanel>
                     </Border>
 
                     <!-- 当前虚拟屏 -->

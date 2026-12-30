@@ -52,8 +52,9 @@ public sealed class ParsecVddBackend : IVirtualDisplayBackend
         return new(Kind, DisplayName, health, state.Text, state.InstanceId,
             RequiresKeepAlive: true,
             CanInstall: health == VirtualDisplayBackendHealth.Missing && ParsecVdd.HasBundledSetup,
-            CanRepair: health is VirtualDisplayBackendHealth.Disabled or VirtualDisplayBackendHealth.Problem,
-            InstanceId: state.InstanceId);
+            CanRepair: !state.NeedsReboot && health is VirtualDisplayBackendHealth.Disabled or VirtualDisplayBackendHealth.Problem,
+            InstanceId: state.InstanceId,
+            NeedsReboot: state.NeedsReboot);
     }
 
     public bool EnsureOpen() => _vdd.IsOpen || _vdd.Open();
@@ -102,25 +103,10 @@ public sealed class VirtualDisplayManager
             return chosen != null && chosen.Probe().IsUsable ? chosen : null;
         }
 
-        // Auto：优先选开源免保活 IddCx，其次兼容 Parsec；
-        // 若首次安装开源驱动后尚未重启（尚无开源虚拟屏，但兼容虚拟屏正在线串流），则继续保持当前兼容后端避免守护抖动
+        // Auto：优先内置开源签名 IddCx（MttVDD v24.12.24，零 Parsec、免保活）；仅在其不可用时回退兼容 Parsec
         var openIdd = _backends.FirstOrDefault(b => b.Kind == VirtualDisplayBackendKind.OpenIdd);
+        if (openIdd != null && openIdd.Probe().IsUsable) return openIdd;
         var parsec = _backends.FirstOrDefault(b => b.Kind == VirtualDisplayBackendKind.ParsecLegacy);
-        if (openIdd != null && openIdd.Probe().IsUsable)
-        {
-            if (openIdd is IddVirtualDisplayBackend && parsec is ParsecVddBackend && parsec.Probe().IsUsable && OperatingSystem.IsWindows())
-            {
-                try
-                {
-                    var displays = DisplayManager.Enumerate();
-                    // 只要兼容虚拟屏仍在位（含待机态）且新装的开源驱动尚未枚举出屏幕（如待重启），就保持兼容后端不抖动
-                    if (displays.Any(d => d.IsParsec) && !displays.Any(d => d.IsOpenIddVirtual))
-                        return parsec;
-                }
-                catch { }
-            }
-            return openIdd;
-        }
         if (parsec != null && parsec.Probe().IsUsable) return parsec;
         return null;
     }
@@ -141,6 +127,21 @@ public sealed class VirtualDisplayManager
             : all.FirstOrDefault(s => s.Kind == _settings.VirtualDisplayBackend && s.IsUsable);
 
         if (usable != null) return usable;
+
+        var pendingReboot = all.FirstOrDefault(s => s.NeedsReboot);
+        if (pendingReboot != null)
+        {
+            return new(pendingReboot.Kind,
+                "虚拟副屏（系统待重启）",
+                VirtualDisplayBackendHealth.Problem,
+                ParsecVdd.PendingRebootMessage,
+                pendingReboot.Detail,
+                RequiresKeepAlive: pendingReboot.RequiresKeepAlive,
+                CanInstall: false,
+                CanRepair: false,
+                InstanceId: pendingReboot.InstanceId,
+                NeedsReboot: true);
+        }
 
         var disabledOrProblem = all.FirstOrDefault(s => s.Health is VirtualDisplayBackendHealth.Disabled or VirtualDisplayBackendHealth.Problem);
         if (disabledOrProblem != null)

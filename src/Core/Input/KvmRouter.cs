@@ -79,6 +79,18 @@ public sealed class KvmRouter
             _peerMonitors = document.Monitors
                 .Where(m => m.Active && !string.Equals(m.Owner, localOwner, StringComparison.OrdinalIgnoreCase))
                 .ToList();
+            // 对端处于锁屏/息屏状态时可能上报 0 块活跃屏：回退使用 RememberedMonitors 中的物理主屏记忆，
+            // 确保鼠标依然能跨过去唤醒并解锁对端电脑，不会撞在本机边缘过不去。
+            if (_peerMonitors.Count == 0 && document.RememberedMonitors is { Count: > 0 })
+            {
+                var rememberedPeers = document.RememberedMonitors
+                    .Where(m => !string.Equals(m.Owner, localOwner, StringComparison.OrdinalIgnoreCase) && m.Width > 0 && m.Height > 0)
+                    .ToList();
+                var preferred = rememberedPeers.Where(m => !m.Virtual && m.Active).ToList();
+                if (preferred.Count == 0) preferred = rememberedPeers.Where(m => !m.Virtual).ToList();
+                if (preferred.Count == 0) preferred = rememberedPeers.Where(m => m.Active).ToList();
+                _peerMonitors = preferred;
+            }
         }
     }
 

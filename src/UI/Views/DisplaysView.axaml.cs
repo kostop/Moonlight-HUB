@@ -397,7 +397,7 @@ public partial class DisplaysView : UserControl, IRefreshable
     {
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions("44,*,Auto") };
 
-        var icon = Ui.Icon(d.IsParsec ? Symbol.Tablet : Symbol.Desktop, Ui.Res(d.IsParsec ? "AccentBrush" : "MutedBrush"), 22);
+        var icon = Ui.Icon(d.IsVirtual ? Symbol.Tablet : Symbol.Desktop, Ui.Res(d.IsVirtual ? "AccentBrush" : "MutedBrush"), 22);
         icon.VerticalAlignment = VerticalAlignment.Top;
         grid.Children.Add(icon);
 
@@ -405,8 +405,8 @@ public partial class DisplaysView : UserControl, IRefreshable
         var head = Ui.Row(new TextBlock { Text = d.Label, FontWeight = FontWeight.SemiBold, FontSize = 14, VerticalAlignment = VerticalAlignment.Center });
         if (d.Primary) head.Children.Add(Ui.Pill("主屏", "warn"));
         head.Children.Add(Ui.Pill(d.Active ? "已激活" : "未激活", d.Active ? "ok" : "muted"));
-        if (d.IsParsec) head.Children.Add(Ui.Pill($"虚拟屏 槽位 {d.ParsecSlot}", "accent"));
-        if (d.IsParsec && Hub.Engine.IsReplugPending(d.ParsecSlot)) head.Children.Add(Ui.Pill("待重新插拔（客户端断开后）", "warn"));
+        if (d.IsVirtual) head.Children.Add(Ui.Pill($"虚拟屏 槽位 {d.ParsecSlot}", "accent"));
+        if (d.IsVirtual && Hub.Engine.IsReplugPending(d.ParsecSlot)) head.Children.Add(Ui.Pill("待重新插拔（客户端断开后）", "warn"));
         info.Children.Add(head);
         info.Children.Add(Ui.T($"{d.GdiName}   {d.ModeText}   位置 {d.PositionText}   {(d.Orientation != 0 ? $"旋转 {d.Orientation * 90}°   " : string.Empty)}", "Muted"));
         var idText = new TextBlock { Text = d.SunshineDeviceId, Foreground = Ui.Res("MutedBrush"), VerticalAlignment = VerticalAlignment.Center };
@@ -434,15 +434,17 @@ public partial class DisplaysView : UserControl, IRefreshable
         if (d.Active)
         {
             var profile = Hub.ActiveProfile;
-            var spec = d.IsParsec ? profile?.VirtualDisplays.FirstOrDefault(v => v.Slot == d.ParsecSlot) : null;
+            var spec = d.IsVirtual ? profile?.VirtualDisplays.FirstOrDefault(v => v.Slot == d.ParsecSlot) : null;
             var targetWidth = d.Width;
             var targetHeight = d.Height;
             var targetHz = d.RefreshRate;
             List<VirtualModeChoice> choices;
-            if (d.IsParsec && profile != null && spec != null)
+            if (d.IsVirtual && profile != null && spec != null)
             {
-                targetWidth = spec.Width;
-                targetHeight = spec.Height;
+                // 使用引擎实际生效的目标分辨率，避免开启“跟随客户端分辨率”时下拉框误显方案值并阻止重选。
+                var effective = Hub.Engine.TargetResolution(profile, spec, d);
+                targetWidth = effective.Width;
+                targetHeight = effective.Height;
                 targetHz = Hub.Engine.TargetHz(profile, spec, d);
                 // 同时列出驱动已发布的模式、注册表里等待重新插拔的自定义模式，以及方案当前模式。
                 choices = ParsecModeCatalog.Build(d.GdiName, targetWidth, targetHeight, targetHz);
@@ -455,8 +457,8 @@ public partial class DisplaysView : UserControl, IRefreshable
                     .OrderByDescending(c => c.Hz)
                     .ToList();
             }
-            var combo = new ComboBox { Width = d.IsParsec ? 290 : 170, Margin = new Thickness(0, 0, 8, 0) };
-            if (d.IsParsec)
+            var combo = new ComboBox { Width = d.IsVirtual ? 290 : 170, Margin = new Thickness(0, 0, 8, 0) };
+            if (d.IsVirtual)
                 ToolTip.SetTip(combo, "选择完整的分辨率和刷新率会记入当前方案并立即应用；注册表中尚未发布的模式会在客户端断开后自动重新插拔虚拟屏生效。手动选择分辨率会关闭当前方案的“跟随客户端分辨率”。");
             foreach (var c in choices) combo.Items.Add(c);
             combo.SelectedItem = choices.FirstOrDefault(c => c.Width == targetWidth && c.Height == targetHeight && c.Hz == targetHz)
@@ -464,7 +466,7 @@ public partial class DisplaysView : UserControl, IRefreshable
             combo.SelectionChanged += (_, _) =>
             {
                 if (combo.SelectedItem is not VirtualModeChoice choice) return;
-                if (d.IsParsec)
+                if (d.IsVirtual)
                 {
                     if (choice.Width == targetWidth && choice.Height == targetHeight && choice.Hz == targetHz) return;
                     PickVirtualMode(d.ParsecSlot, choice.Width, choice.Height, choice.Hz);
@@ -498,7 +500,7 @@ public partial class DisplaysView : UserControl, IRefreshable
         else
         {
             var profile = Hub.ActiveProfile;
-            var spec = d.IsParsec ? profile?.VirtualDisplays.FirstOrDefault(v => v.Slot == d.ParsecSlot) : null;
+            var spec = d.IsVirtual ? profile?.VirtualDisplays.FirstOrDefault(v => v.Slot == d.ParsecSlot) : null;
             if (profile != null && spec != null)
             {
                 // 待机虚拟屏无法枚举 Windows 模式，但仍可从注册表自定义模式中选择完整分辨率。

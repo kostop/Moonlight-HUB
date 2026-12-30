@@ -56,9 +56,9 @@ internal sealed class VddRecovery(HubSettings settings, IVddDriver driver, TimeP
         _retryAt = default;
     }
 
-    private VddResult Block(string reason)
+    private VddResult Block(string reason, int? exitCode = null)
     {
-        var result = new VddResult(false, reason);
+        var result = new VddResult(false, reason, exitCode);
         _failure = result;
         return result;
     }
@@ -78,9 +78,10 @@ internal sealed class VddRecovery(HubSettings settings, IVddDriver driver, TimeP
             var now = clock.GetUtcNow();
             if (!manual && _failure is { } previous && now < _probeAt) return previous;
 
-            // 只比较设备身份和稳定的问题码。与设备无关的 PnP 状态位抖动不能解除 1167 暂停。
+            // 只比较设备身份、稳定问题码和待重启标记。与设备无关的 PnP 状态位抖动不能解除 1167 / 3010 暂停。
             var state = driver.Query();
             if (manual || _device?.Health != state.Health || _device.Problem != state.Problem ||
+                _device.NeedsReboot != state.NeedsReboot ||
                 !string.Equals(_device.InstanceId, state.InstanceId, StringComparison.OrdinalIgnoreCase) ||
                 _device.Verified != state.Verified) Reset();
             _device = state;
@@ -88,6 +89,8 @@ internal sealed class VddRecovery(HubSettings settings, IVddDriver driver, TimeP
 
             var install = state.Health == ParsecVdd.DeviceHealth.Missing && !manual;
             if (!install && !state.Verified) return Block("无法确认 Parsec 设备身份，未操作任何适配器");
+            if (state.NeedsReboot)
+                return Block(ParsecVdd.PendingRebootMessage, 3010);
             if (!manual && state.Health == ParsecVdd.DeviceHealth.Disabled)
                 return Block("Parsec 设备已禁用，自动恢复已暂停，请在虚拟屏页手动启用");
             if (request == Request.Automatic && state.Health == ParsecVdd.DeviceHealth.Ok && driver.Open())
@@ -97,7 +100,7 @@ internal sealed class VddRecovery(HubSettings settings, IVddDriver driver, TimeP
             }
             if (!manual && _failure is { } failure)
             {
-                if (failure.ExitCode == 1167) return failure;
+                if (failure.ExitCode is 1167 or 3010) return failure;
                 if (now < _retryAt)
                 {
                     if (_retryAt < _probeAt) _probeAt = _retryAt;
@@ -122,7 +125,7 @@ internal sealed class VddRecovery(HubSettings settings, IVddDriver driver, TimeP
             _failures++;
             now = clock.GetUtcNow();
             _retryAt = now.AddSeconds(seconds);
-            _probeAt = now.AddSeconds(result.ExitCode == 1167 ? 30 : Math.Min(30, seconds));
+            _probeAt = now.AddSeconds(result.ExitCode is 1167 or 3010 ? 30 : Math.Min(30, seconds));
             return result;
         }
     }

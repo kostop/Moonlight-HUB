@@ -1,4 +1,5 @@
 using MoonlightHub.Core;
+using MoonlightHub.Native;
 using static MoonlightHub.Tests.Program;
 using Health = MoonlightHub.Core.ParsecVdd.DeviceHealth;
 using Device = MoonlightHub.Core.ParsecVdd.DeviceState;
@@ -59,6 +60,24 @@ internal static class VddRecoveryTests
     {
         tests.Add(("禁用的 Parsec 不因启动、抓取漂移或布局复核被启用", () => CheckPaused(Disabled, true, 0)));
         tests.Add(("1167 保留原始错误，长时间守护和自动应用不重复重启", () => CheckPaused(Broken, true, 1167)));
+        tests.Add(("3010 待重启保留原始错误，长时间守护和自动应用不重复重启", () => CheckPaused(Broken, true, 3010)));
+        tests.Add(("设备标记 DN_NEED_RESTART 时零重启拦截，重启标记清除后自动恢复", () =>
+        {
+            var clock = new Clock();
+            var needReboot = Broken with { Status = NativeMethods.DN_NEED_RESTART | NativeMethods.DN_HAS_PROBLEM };
+            var device = new Driver { State = needReboot };
+            var policy = new VddRecovery(new(), device, clock);
+            var auto = policy.EnsureReady();
+            var manual = policy.RestartManually();
+            Assert(!auto.Ok && auto.ExitCode == 3010 && auto.Message == ParsecVdd.PendingRebootMessage, "自动检查未返回待重启提示");
+            Assert(!manual.Ok && manual.ExitCode == 3010 && manual.Message == ParsecVdd.PendingRebootMessage, "手动重启未拦截待重启设备");
+            Assert(device.Commands.Count == 0, "DN_NEED_RESTART 状态下仍调用了 pnputil 重启");
+            clock.Advance(300);
+            Assert(policy.EnsureReady().ExitCode == 3010 && device.Commands.Count == 0, "长时间等待后仍尝试重启待重启设备");
+            device.State = Healthy;
+            clock.Advance(30);
+            Assert(policy.EnsureReady().Ok && device.IsOpen && device.Commands.Count == 0, "重启恢复后未直接打开设备");
+        }));
         tests.Add(("关闭自动重启时，启动、守护和自动应用均尊重开关", () => CheckPaused(Broken, false, 0)));
         tests.Add(("代码 43 瞬态失败退避后恢复，成功后不遗留退避", () =>
         {
@@ -189,7 +208,7 @@ internal static class VddRecoveryTests
         var clock = new Clock();
         var policy = new VddRecovery(settings, device, clock);
         var startup = policy.EnsureReady();
-        Assert(!startup.Ok && (code != 1167 || startup.ExitCode == 1167), "启动时没有保留驱动故障");
+        Assert(!startup.Ok && (code is not (1167 or 3010) || startup.ExitCode == code), "启动时没有保留驱动故障");
         var instances = new SunshineInstanceManager(settings);
         using var vdd = new ParsecVdd();
         var engine = new ProfileEngine(settings, saved, vdd, instances, policy);
@@ -216,7 +235,7 @@ internal static class VddRecoveryTests
         Assert(policy.CanApply(new Profile { Mode = ProfileMode.MainOnly }), "仅主屏被驱动暂停挡住");
         var result = engine.ApplyAsync(profile, automatic: true).GetAwaiter().GetResult();
         Assert(!result.Success && result.Summary == startup.Message, "自动应用未沿用启动时的恢复策略");
-        Assert(device.Commands.Count == (code == 1167 ? 1 : 0), "启动、守护、应用发生重复或越权重启");
+        Assert(device.Commands.Count == (code is 1167 or 3010 ? 1 : 0), "启动、守护、应用发生重复或越权重启");
         Assert(device.Queries is > 1 and < 100, "暂停时没有低频只读探测，或每轮都在遍历设备");
     }
 }

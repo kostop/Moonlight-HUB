@@ -32,7 +32,7 @@ public sealed class DisplayReconnectState
     /// <param name="displays">当前显示器快照，待机虚拟屏不参与物理连接判断。</param>
     public bool Observe(IReadOnlyList<DisplayInfo> displays)
     {
-        var current = Ids(displays.Where(d => d.IsReady && !d.IsParsec).Select(d => d.SunshineDeviceId));
+        var current = Ids(displays.Where(d => d.IsReady && !d.IsVirtual).Select(d => d.SunshineDeviceId));
         lock (_gate)
         {
             var changed = !_observed.SetEquals(current);
@@ -51,7 +51,7 @@ public sealed class DisplayReconnectState
     /// <param name="displays">恢复成功后实际激活的显示器快照。</param>
     public bool Complete(IReadOnlyList<DisplayInfo> displays)
     {
-        var current = Ids(displays.Where(d => d.IsReady && !d.IsParsec).Select(d => d.SunshineDeviceId));
+        var current = Ids(displays.Where(d => d.IsReady && !d.IsVirtual).Select(d => d.SunshineDeviceId));
         lock (_gate)
         {
             if (!_expected.IsSubsetOf(current)) return false;
@@ -86,7 +86,7 @@ public static class DisplayReconnectLayout
         IReadOnlyDictionary<string, DisplayPlacement> physicalLayout, IReadOnlyList<VirtualDisplaySpec> virtualDisplays)
     {
         var active = displays.Where(d => d.IsReady).ToList();
-        var physical = active.Where(d => !d.IsParsec).ToList();
+        var physical = active.Where(d => !d.IsVirtual).ToList();
         var ids = physical.Select(d => d.SunshineDeviceId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (expectedIds.Count == 0 || expectedIds.Any(id => !ids.Contains(id)))
             return new(false, false, [], "等待原有物理显示器重新连接");
@@ -100,9 +100,9 @@ public static class DisplayReconnectLayout
         {
             var x = display.PositionX;
             var y = display.PositionY;
-            if (!display.IsParsec && remembered.TryGetValue(display.SunshineDeviceId, out var old))
+            if (!display.IsVirtual && remembered.TryGetValue(display.SunshineDeviceId, out var old))
                 (x, y) = (old.X - origin.X, old.Y - origin.Y);
-            else if (display.IsParsec && virtualDisplays.FirstOrDefault(v => v.Slot == display.ParsecSlot) is { Placement: Placement.Custom, X: { } vx, Y: { } vy })
+            else if (display.IsVirtual && virtualDisplays.FirstOrDefault(v => v.Slot == display.ParsecSlot) is { Placement: Placement.Custom, X: { } vx, Y: { } vy })
                 (x, y) = (vx - origin.X, vy - origin.Y);
             // 明确保留当前刷新率，避免通用摆放逻辑顺便修正虚拟屏的刷新率。
             items.Add(new LayoutItem(display) { X = x, Y = y, Primary = display == primary[0], RefreshRate = display.RefreshRate });

@@ -54,6 +54,8 @@ internal sealed class WindowsInputHook : IDisposable
     internal static Action? RawMouseLocalTick;
     /// <summary>原生 KVM 获取或释放鼠标 Raw Input 归属权时通知平板光标通道。</summary>
     internal static Action<bool>? RawInputOwnerChanged;
+    /// <summary>低级鼠标钩子确认本次移动留在本机后触发一次零阻塞通知（传入 win32k 已提交的物理坐标 info.pt）。</summary>
+    internal static Action<int, int>? LocalMouseMoved;
 
     private readonly Func<bool> _isControllingRemote;
     private readonly Func<int, int, int, int, bool> _onLocalEdgeCheck;
@@ -314,7 +316,7 @@ internal sealed class WindowsInputHook : IDisposable
             {
                 var size = (uint)_rawBuf.Length;
                 var copied = GetRawInputData(msg.lParam, RID_INPUT, _rawBuf, ref size, (uint)RawHeaderSize);
-                if (copied >= (uint)(RawHeaderSize + 20) && BitConverter.ToUInt32(_rawBuf, 0) == RIM_TYPEMOUSE)
+                if (copied != uint.MaxValue && copied >= (uint)(RawHeaderSize + 20) && BitConverter.ToUInt32(_rawBuf, 0) == RIM_TYPEMOUSE)
                 {
                     var usFlags = BitConverter.ToUInt16(_rawBuf, RawHeaderSize);
                     // 仅采集相对鼠标位移（自动跳过触摸屏/绝对指针注入）
@@ -410,6 +412,7 @@ internal sealed class WindowsInputHook : IDisposable
                     Volatile.Write(ref _missedRawMoves, 0);
                     return new IntPtr(1);
                 }
+                LocalMouseMoved?.Invoke(info.pt.X, info.pt.Y);
                 return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
             }
 

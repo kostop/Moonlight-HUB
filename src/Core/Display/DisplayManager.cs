@@ -33,6 +33,7 @@ public sealed class DisplayInfo
     public bool IsParsec => DevicePath.Contains(ParsecVdd.MonitorId, StringComparison.OrdinalIgnoreCase) || InstanceId.Contains(ParsecVdd.MonitorId, StringComparison.OrdinalIgnoreCase);
     /// <summary>识别开源 Windows IddCx 虚拟屏（Virtual-Display-Driver / SudoVDA / IddSampleDriver）。</summary>
     public bool IsOpenIddVirtual =>
+        DevicePath.Contains("MTT1337", StringComparison.OrdinalIgnoreCase) || InstanceId.Contains("MTT1337", StringComparison.OrdinalIgnoreCase) ||
         DevicePath.Contains("MTTVDD", StringComparison.OrdinalIgnoreCase) || InstanceId.Contains("MTTVDD", StringComparison.OrdinalIgnoreCase) ||
         DevicePath.Contains("VDD001", StringComparison.OrdinalIgnoreCase) || InstanceId.Contains("VDD001", StringComparison.OrdinalIgnoreCase) ||
         DevicePath.Contains("SUDVDA", StringComparison.OrdinalIgnoreCase) || InstanceId.Contains("SUDVDA", StringComparison.OrdinalIgnoreCase) ||
@@ -84,7 +85,7 @@ public sealed class LayoutItem
     {
         GdiName = display.GdiName;
         ExpectedDevicePath = display.DevicePath;
-        RequireParsec = display.IsParsec;
+        RequireParsec = display.IsVirtual;
     }
 
     public string GdiName { get; set; } = string.Empty;
