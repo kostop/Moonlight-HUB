@@ -94,8 +94,49 @@ if (-not $isAdmin) {
 
 if ($Elevated) { Start-Transcript -Path $logFile -Force | Out-Null }
 try {
-    function Start-Hub([string]$dir) {
+    function Start-Hub([string]$dir, [switch]$Detached) {
         $exe = Join-Path $dir 'MoonlightHub.exe'
+        if ($Detached) {
+            # 通过临时一次性计划任务在 Task Scheduler 服务进程树下启动最终实例，
+            # 彻底脱离当前终端/子作业的 Windows Job Object，避免脚本退出时把 Hub 一并回收。
+            $taskName = "MoonlightHub-HotRestart-$PID"
+            $beforeIds = @(Get-Process MoonlightHub -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+            try {
+                $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+                $action = New-ScheduledTaskAction -Execute $exe -Argument '--minimized --replace' -WorkingDirectory $dir
+                $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+                $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+                Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+                Start-ScheduledTask -TaskName $taskName
+
+                $deadline = (Get-Date).AddSeconds(15)
+                $spawned = $null
+                do {
+                    Start-Sleep -Milliseconds 250
+                    $candidates = @(Get-Process MoonlightHub -ErrorAction SilentlyContinue | Where-Object { $beforeIds -notcontains $_.Id })
+                    foreach ($c in $candidates) {
+                        $cPath = $null
+                        try { $cPath = $c.Path } catch { }
+                        if ([string]::IsNullOrEmpty($cPath) -or $cPath.Equals($exe, [StringComparison]::OrdinalIgnoreCase)) {
+                            $spawned = $c
+                            break
+                        }
+                    }
+                } while ($null -eq $spawned -and (Get-Date) -lt $deadline)
+
+                if ($null -ne $spawned) {
+                    Write-Output ("已通过独立桌面会话从 {0} 启动 pid={1}（已脱离作业树）" -f $dir, $spawned.Id)
+                    return $spawned
+                }
+                Write-Warning '独立桌面会话启动超时，回退到直接启动'
+            }
+            catch {
+                Write-Warning ("独立桌面会话启动失败，回退到直接启动: {0}" -f $_.Exception.Message)
+            }
+            finally {
+                Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
+            }
+        }
         $p = Start-Process -FilePath $exe -ArgumentList '--minimized', '--replace' -WorkingDirectory $dir -PassThru
         Write-Output ("已从 {0} 启动 pid={1}" -f $dir, $p.Id)
         return $p
@@ -131,9 +172,12 @@ try {
     if ($failed.Count -gt 0) { Write-Warning ("以下文件被占用，未更新（实例重启后再运行一次即可）: " + ($failed -join ', ')) }
 
     Write-Output '== 第二次热替换：回到 dist =='
-    $p2 = Start-Hub $dist
+    $p2 = Start-Hub $dist -Detached
     if (-not (Wait-OtherHubsExit $p2.Id)) { Write-Warning 'staging 实例未在 30 秒内退出' }
     Start-Sleep -Seconds 2
+    if (-not (Get-Process -Id $p2.Id -ErrorAction SilentlyContinue)) {
+        throw "正式目录实例 pid=$($p2.Id) 在接管后提前退出"
+    }
     Remove-Item -Path $staging -Recurse -Force -ErrorAction SilentlyContinue
     Write-Output ("完成。当前 Hub pid={0}，路径 {1}" -f $p2.Id, $dist)
 }
