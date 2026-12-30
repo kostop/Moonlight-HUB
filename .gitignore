@@ -11,3 +11,9 @@ artifacts/
 .vs/
 *.log
 tools/fix-paths-after-organize.ps1
+
+# Android client build/local artifacts
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
